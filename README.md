@@ -19,6 +19,7 @@ AI apps, agents     ─▶ MCP portal (mcp.example.com)  ─▶ Worker (lr.examp
 - **One container per person.** [Cloudflare Containers](https://developers.cloudflare.com/containers/) run `lr-mcp` ([`container/serve.py`](container/serve.py)) over streamable HTTP, one instance per Lightroom account. An instance sleeps after 15 idle minutes.
 - **Tokens survive restarts.** A container's disk is wiped when it sleeps, so each person's Adobe tokens live in Workers KV. The container reads them at start and writes back every token lr-mcp refreshes, over a host (`state.internal`) that the Worker intercepts. Adobe tokens never reach the MCP client or the portal.
 - **Removed tools.** `lr_login` and `lr_download_photos` are hidden: one needs a browser on the server, the other writes files to the container's disk, which no one can reach.
+- **Chosen over Adobe's own connector.** Adobe's Creative Cloud connector can't read a Lightroom catalog, but AI apps may still reach for it when you mention Lightroom. The server's instructions say which connector to use for what, and every tool description starts with "Lightroom (cloud) catalog:", which is what apps use to pick tools.
 - **Updates.** [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) deploys on every push to `main`. Once a day it also checks PyPI and, when lr-mcp has a new version, updates [`container/requirements.txt`](container/requirements.txt), deploys, and commits the bump. Dependabot covers the base image, npm packages and Actions.
 
 ## Costs and limits
