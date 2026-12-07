@@ -1,0 +1,68 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 9 * * *" # daily: pick up new lr-mcp releases from PyPI
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: deploy
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bump lr-mcp to the latest PyPI release
+        id: bump
+        if: github.event_name == 'schedule'
+        run: |
+          latest=$(curl -fsS https://pypi.org/pypi/lr-mcp/json | jq -r .info.version)
+          current=$(sed -n 's/^lr-mcp==//p' container/requirements.txt)
+          if [ "$latest" = "$current" ]; then
+            echo "lr-mcp $current is current"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "lr-mcp==$latest" > container/requirements.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Bump lr-mcp to $latest"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Skip when nothing changed
+        id: go
+        run: echo "deploy=${{ github.event_name != 'schedule' || steps.bump.outputs.changed == 'true' }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.go.outputs.deploy == 'true'
+        with:
+          node-version: 22
+          cache: npm
+
+      - if: steps.go.outputs.deploy == 'true'
+        run: npm ci
+
+      - if: steps.go.outputs.deploy == 'true'
+        run: npx tsc --noEmit
+
+      - name: Deploy
+        if: steps.go.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::Set the CLOUDFLARE_API_TOKEN repository secret (see README)."
+            exit 1
+          fi
+          npx cf deploy
+
+      # Only after a successful deploy, so main always matches what is running.
+      - name: Push the version bump
+        if: steps.bump.outputs.changed == 'true'
+        run: git push

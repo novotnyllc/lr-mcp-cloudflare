@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # lr-mcp itself is bumped daily by the deploy workflow; this covers the rest.
+  - package-ecosystem: docker
+    directory: /container
+    schedule: { interval: weekly }
+  - package-ecosystem: npm
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      all: { patterns: ["*"] }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
