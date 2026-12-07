@@ -3,98 +3,147 @@ name: deploy
 on:
   push:
     branches: [main]
-  schedule:
-    - cron: "23 * * * *" # hourly: pick up new lr-mcp releases from PyPI
   workflow_dispatch:
 
 permissions:
-  contents: write
-  actions: write # keep-alive below
+  contents: read
 
-concurrency: deploy
+concurrency:
+  group: deploy
+  cancel-in-progress: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     env:
-      # Deployment settings are repository variables (Settings → Secrets and variables → Actions → Variables).
+      # Deployment settings are repository variables (Settings -> Secrets and variables -> Actions -> Variables).
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       LR_HOSTNAME: ${{ vars.LR_HOSTNAME }}
-      LR_STATE_KV_ID: ${{ vars.LR_STATE_KV_ID }}
       LR_OAUTH_KV_ID: ${{ vars.LR_OAUTH_KV_ID }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check PyPI for a newer lr-mcp
-        id: bump
-        if: github.event_name != 'push'
-        run: |
-          latest=$(curl -fsS https://pypi.org/pypi/lr-mcp/json | jq -r .info.version)
-          current=$(sed -n 's/^lr-mcp==//p' container/requirements.txt)
-          if [ "$latest" = "$current" ]; then
-            echo "lr-mcp $current is the latest release." >> "$GITHUB_STEP_SUMMARY"
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "lr-mcp==$latest" > container/requirements.txt
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "Bump lr-mcp to $latest"
-          echo "New lr-mcp release: **$current → $latest** ([changes](https://github.com/longfin/lr-mcp/releases))." >> "$GITHUB_STEP_SUMMARY"
-          echo "changed=true" >> "$GITHUB_OUTPUT"
-
-      - name: Decide whether to deploy
-        id: go
-        run: echo "deploy=${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' || steps.bump.outputs.changed == 'true' }}" >> "$GITHUB_OUTPUT"
-
-      # The same lr-mcp version the image installs, checked before anything is deployed.
-      - uses: actions/setup-python@v5
-        if: steps.go.outputs.deploy == 'true'
-        with:
-          python-version: "3.12"
-      - name: Smoke-test the container wrapper
-        if: steps.go.outputs.deploy == 'true'
-        run: |
-          pip install -q -r container/requirements.txt
-          python container/smoke_test.py
-
       - uses: actions/setup-node@v4
-        if: steps.go.outputs.deploy == 'true'
         with:
           node-version: 22
           cache: npm
-      - if: steps.go.outputs.deploy == 'true'
-        run: npm ci
-      - if: steps.go.outputs.deploy == 'true'
-        run: npx tsc --noEmit
 
-      - name: Deploy
-        if: steps.go.outputs.deploy == 'true'
+      - run: npm ci
+
+      - run: npm run check
+
+      - run: npm test
+
+      - name: Verify required variables and secrets
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           ADOBE_CLIENT_ID: ${{ secrets.ADOBE_CLIENT_ID }}
           ADOBE_CLIENT_SECRET: ${{ secrets.ADOBE_CLIENT_SECRET }}
           ALLOWED_EMAILS: ${{ secrets.ALLOWED_EMAILS }}
         run: |
-          for name in CLOUDFLARE_API_TOKEN ADOBE_CLIENT_ID ADOBE_CLIENT_SECRET ALLOWED_EMAILS; do
-            if [ -z "${!name}" ]; then echo "::error::Set the $name repository secret (see README)."; exit 1; fi
+          set -euo pipefail
+          for name in CLOUDFLARE_ACCOUNT_ID LR_HOSTNAME LR_OAUTH_KV_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Set the $name repository variable (see README)."
+              exit 1
+            fi
           done
+          for name in CLOUDFLARE_API_TOKEN ADOBE_CLIENT_ID ADOBE_CLIENT_SECRET ALLOWED_EMAILS; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Set the $name repository secret (see README)."
+              exit 1
+            fi
+          done
+
+      - name: Capture prior active Worker version
+        id: prior
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          prior_version_id=""
+          err_file="$RUNNER_TEMP/cf-deployments-list.err"
+          trap 'rm -f "$err_file"' EXIT
+
+          # `cf workers deployments list` emits JSON on stdout (`-q` suppresses banner/progress on stderr).
+          if deployments_json=$(npx cf -q workers deployments list --worker lr-mcp 2>"$err_file"); then
+            prior_version_id=$(printf '%s' "$deployments_json" | jq -r '
+              (.deployments // .result.deployments // (if type == "array" then . else [] end))[0].versions
+              | (if type == "array" then (sort_by(.percentage // 0) | reverse | .[0].version_id) else empty end)
+              // empty
+            ')
+          else
+            echo "::notice::Could not list prior lr-mcp deployments (expected on first clean-slate deploy)."
+            cat "$err_file" || true
+          fi
+
+          if [[ "$prior_version_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            echo "Captured prior active Worker version ID: $prior_version_id"
+            echo "version_id=$prior_version_id" >> "$GITHUB_OUTPUT"
+          else
+            echo "No prior active Worker version ID captured; automatic rollback will be skipped if smoke check fails."
+            echo "version_id=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ADOBE_CLIENT_ID: ${{ secrets.ADOBE_CLIENT_ID }}
+          ADOBE_CLIENT_SECRET: ${{ secrets.ADOBE_CLIENT_SECRET }}
+          ALLOWED_EMAILS: ${{ secrets.ALLOWED_EMAILS }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f "$RUNNER_TEMP/secrets.json"' EXIT
           # The Worker's secrets ship with every version, so editing them in GitHub and re-running applies them.
           umask 077
-          jq -n --arg id "$ADOBE_CLIENT_ID" --arg secret "$ADOBE_CLIENT_SECRET" --arg emails "$ALLOWED_EMAILS" \
-            '{ADOBE_CLIENT_ID: $id, ADOBE_CLIENT_SECRET: $secret, ALLOWED_EMAILS: $emails}' > "$RUNNER_TEMP/secrets.json"
+          jq -n \
+            --arg id "$ADOBE_CLIENT_ID" \
+            --arg secret "$ADOBE_CLIENT_SECRET" \
+            --arg emails "$ALLOWED_EMAILS" \
+            '{ADOBE_CLIENT_ID: $id, ADOBE_CLIENT_SECRET: $secret, ALLOWED_EMAILS: $emails}' \
+            > "$RUNNER_TEMP/secrets.json"
           npx cf deploy --secrets-file "$RUNNER_TEMP/secrets.json"
-          rm -f "$RUNNER_TEMP/secrets.json"
-          echo "Deployed lr-mcp $(sed -n 's/^lr-mcp==//p' container/requirements.txt) to https://$LR_HOSTNAME/mcp." >> "$GITHUB_STEP_SUMMARY"
 
-      # Only after a successful deploy, so main always matches what is running.
-      - name: Push the version bump
-        if: steps.bump.outputs.changed == 'true'
-        run: git push
-
-      # GitHub disables schedules in public repos after 60 days without activity; re-enabling resets that.
-      - name: Keep the schedule alive
-        if: github.event_name == 'schedule'
+      - name: Verify live deployment (with automatic rollback on failure)
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/deploy.yml/enable"
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PRIOR_VERSION_ID: ${{ steps.prior.outputs.version_id }}
+        run: |
+          set -euo pipefail
+          passed=false
+          for attempt in 1 2 3; do
+            echo "Live smoke check attempt $attempt/3 against https://$LR_HOSTNAME..."
+            if node scripts/smoke-live.mjs "https://$LR_HOSTNAME"; then
+              passed=true
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 3
+            fi
+          done
+
+          if [ "$passed" = "true" ]; then
+            echo "Deployed and verified lr-mcp at https://$LR_HOSTNAME/mcp." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "::error::Post-deploy live smoke check failed against https://$LR_HOSTNAME."
+          if [ -n "$PRIOR_VERSION_ID" ]; then
+            echo "Attempting automatic rollback to prior Worker version $PRIOR_VERSION_ID..."
+            versions_json=$(jq -cn --arg v "$PRIOR_VERSION_ID" '[{version_id: $v, percentage: 100}]')
+            if npx cf -q workers deployments create \
+              --worker lr-mcp \
+              --strategy percentage \
+              --versions "$versions_json" \
+              --bypass-deployment-checks; then
+              echo "::warning::Rolled back lr-mcp traffic to prior version $PRIOR_VERSION_ID after smoke check failure."
+              echo "Post-deploy smoke check failed; rolled back \`lr-mcp\` to prior version \`$PRIOR_VERSION_ID\`." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::Automatic rollback to $PRIOR_VERSION_ID failed (Cloudflare may reject version rollback across a Durable Object lifecycle boundary). Redeploy the prior known-good commit SHA via git revert."
+              echo "Post-deploy smoke check failed and automatic rollback to \`$PRIOR_VERSION_ID\` failed; redeploy the prior known-good commit SHA via \`git revert\`." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "::warning::No prior Worker version ID was captured before deploy; redeploy a known-good commit SHA via git revert."
+            echo "Post-deploy smoke check failed with no prior version ID to roll back to; redeploy a known-good commit SHA via \`git revert\`." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit 1

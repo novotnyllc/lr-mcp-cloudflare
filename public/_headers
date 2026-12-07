@@ -1,0 +1,10 @@
+# Cloudflare static asset headers.
+# MCP clients (claude.ai, ChatGPT, MCP Inspector, …) fetch the serverInfo/tool icons
+# cross-origin from their own web apps, so the icons must be CORS-readable.
+/icon.svg
+  Access-Control-Allow-Origin: *
+  X-Content-Type-Options: nosniff
+
+/icon.png
+  Access-Control-Allow-Origin: *
+  X-Content-Type-Options: nosniff
