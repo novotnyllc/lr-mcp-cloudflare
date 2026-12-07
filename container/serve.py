@@ -15,6 +15,7 @@ os.environ.setdefault("LR_MCP_HOME", "/state")
 from lr_mcp import client as lr  # noqa: E402  (reads LR_MCP_HOME at import)
 from lr_mcp.server import mcp  # noqa: E402
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
+from mcp.types import ToolAnnotations  # noqa: E402
 
 STATE_URL = os.environ.get("LR_STATE_URL", "http://state.internal/tokens")  # override for local tests
 # These need the server's own machine: a browser on localhost, or a disk the user can read.
@@ -27,16 +28,38 @@ STEERING = (
     "edit an image file the user supplies, or for PDFs, Express, Firefly, fonts and Stock."
 )
 TOOL_PREFIX = "Lightroom (cloud) catalog: "
+# lr-mcp sets no annotations, so apps treat every tool as possibly writing (ChatGPT) or unclassified (Claude).
+# These hints let apps run reads without asking and flag the one destructive tool. All work only on the user's
+# own catalog, so none is "open world".
+READ = dict(read_only_hint=True, open_world_hint=False)
+ANNOTATIONS = {
+    "lr_account": ToolAnnotations(title="Lightroom account", **READ),
+    "lr_list_albums": ToolAnnotations(title="List Lightroom albums", **READ),
+    "lr_list_photos": ToolAnnotations(title="Find Lightroom photos", **READ),
+    "lr_get_photo": ToolAnnotations(title="Lightroom photo details", **READ),
+    "lr_view_photos": ToolAnnotations(title="View Lightroom photos", **READ),
+    "lr_create_project_album": ToolAnnotations(
+        title="Create project album", read_only_hint=False, destructive_hint=False, idempotent_hint=False,
+        open_world_hint=False),
+    "lr_add_to_project_album": ToolAnnotations(
+        title="Add photos to project album", read_only_hint=False, destructive_hint=False, idempotent_hint=True,
+        open_world_hint=False),
+    "lr_delete_project_album": ToolAnnotations(
+        title="Delete project album", read_only_hint=False, destructive_hint=True, idempotent_hint=True,
+        open_world_hint=False),
+}
 
 
-def steer_tool_choice() -> None:
+def describe_tools() -> None:
     # shortcut: sets MCPServer internals (_lowlevel_server, _tool_manager); if a new mcp release renames them, this
-    # only loses the steering text, so it is guarded rather than pinned.
+    # only loses the steering text and hints (the smoke test then fails the deploy), so it is guarded, not pinned.
     try:
         mcp._lowlevel_server.instructions = f"{mcp.instructions or ''}\n\n{STEERING}".strip()
         for tool in mcp._tool_manager.list_tools():
             if not tool.description.startswith(TOOL_PREFIX):
                 tool.description = TOOL_PREFIX + tool.description
+            if tool.annotations is None and tool.name in ANNOTATIONS:  # keep any upstream adds itself
+                tool.annotations = ANNOTATIONS[tool.name]
     except Exception as e:
         print(f"tool steering skipped: {e}", flush=True)
 
@@ -80,7 +103,7 @@ def main() -> None:
             mcp.remove_tool(name)
         except Exception:  # upstream renamed or dropped it; nothing to hide
             pass
-    steer_tool_choice()
+    describe_tools()
     mcp.run(
         "streamable-http",
         host="0.0.0.0",

@@ -64,9 +64,13 @@ def main():
                 time.sleep(0.5)
         else:
             sys.exit("serve.py did not start")
-        tools = {t["name"]: t["description"] for t in rpc("tools/list", id_=2)["tools"]}
+        listed = rpc("tools/list", id_=2)["tools"]
+        tools = {t["name"]: t["description"] for t in listed}
+        hints = {t["name"]: t.get("annotations") or {} for t in listed}
         assert EXPECTED_TOOLS <= tools.keys(), f"missing tools: {EXPECTED_TOOLS - tools.keys()}"
         assert not HIDDEN_TOOLS & tools.keys(), f"tools that should be hidden: {HIDDEN_TOOLS & tools.keys()}"
+        assert all(hints[n].get("readOnlyHint") is True for n in EXPECTED_TOOLS), "read-only hints missing"
+        assert hints.get("lr_delete_project_album", {}).get("destructiveHint") is True, "destructive hint missing"
         assert all(d.startswith("Lightroom (cloud) catalog: ") for d in tools.values()), "tool steering missing"
         assert "Adobe's Creative Cloud" in (init.get("instructions") or ""), "server instructions steering missing"
         with open(os.path.join(home, ".tokens.json"), "w") as f:  # simulate a refresh by lr-mcp
@@ -76,7 +80,7 @@ def main():
                 break
             time.sleep(0.5)
         assert pushed, "a rewritten token file was not pushed back to the store"
-        print(f"ok: {len(tools)} tools, steering present, token sync works")
+        print(f"ok: {len(tools)} tools, steering and hints present, token sync works")
     finally:
         server.terminate()
 
