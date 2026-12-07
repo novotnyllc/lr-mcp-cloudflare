@@ -41,21 +41,25 @@ export class LrMcp extends Container<Env> {
   }
 
   // serve.py reads this person's Adobe tokens from here at start and writes back every refresh.
-  static outboundByHost = {
-    "state.internal": async (req: Request, env: Env, ctx: { containerId: string }) => {
-      if (new URL(req.url).pathname !== "/tokens") return new Response(null, { status: 404 });
-      const key = tokensKey(ctx.containerId);
-      if (req.method === "GET") {
-        const tokens = await env.STATE.get(key);
-        return tokens ? new Response(tokens) : new Response(null, { status: 404 });
-      }
-      if (req.method === "PUT") {
-        await env.STATE.put(key, await req.text());
-        return new Response(null, { status: 204 });
-      }
-      return new Response(null, { status: 405 });
-    },
-  };
+  // Assigned in a static block: a `static outboundByHost = …` field defines its own property and
+  // skips the base class setter that registers handlers, so ContainerProxy would never see it.
+  static {
+    this.outboundByHost = {
+      "state.internal": async (req: Request, env: Env, ctx: { containerId: string }) => {
+        if (new URL(req.url).pathname !== "/tokens") return new Response(null, { status: 404 });
+        const key = tokensKey(ctx.containerId);
+        if (req.method === "GET") {
+          const tokens = await env.STATE.get(key);
+          return tokens ? new Response(tokens) : new Response(null, { status: 404 });
+        }
+        if (req.method === "PUT") {
+          await env.STATE.put(key, await req.text());
+          return new Response(null, { status: 204 });
+        }
+        return new Response(null, { status: 405 });
+      },
+    };
+  }
 }
 
 function allowed(env: Env, email: string): boolean {
