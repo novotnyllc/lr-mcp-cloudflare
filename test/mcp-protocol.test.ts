@@ -1,0 +1,1196 @@
+import { env, SELF } from "cloudflare:test";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  SERVER_DESCRIPTION,
+  TOOL_ANNOTATIONS,
+  TOOL_NAMES,
+  TOOL_PREFIX,
+} from "../src/mcp/metadata.ts";
+import { handleMcpRequest, MAX_MCP_REQUEST_BODY_BYTES } from "../src/mcp/server.ts";
+import { openToken } from "../src/crypto/hmac.ts";
+import { MAX_VIEW_BASE64_BYTES } from "../src/mcp/tools/exports.ts";
+import {
+  ADOBE_IMS_ORIGIN,
+  LIGHTROOM_API_ORIGIN,
+  type Env,
+  type Props,
+} from "../src/types.ts";
+import {
+  lrJsonResponse,
+  mockAdobeAccount,
+  mockAdobeAlbum,
+  mockAdobeAsset,
+  mockAdobeCatalog,
+  mockAdobePage,
+  mockDevelopXmp,
+  TEST_IDS,
+} from "./helpers/mock-adobe.ts";
+
+const testEnv = env as unknown as Env;
+const PUBLIC_ORIGIN = "https://lr.example.test";
+const HOST = "lr.example.test";
+
+const EXPECTED_TOOL_NAMES = [
+  "get_account",
+  "get_catalog",
+  "list_albums",
+  "get_album",
+  "list_photos",
+  "get_photo",
+  "get_photos",
+  "list_presets",
+  "view_photos",
+  "create_project_set",
+  "create_project_album",
+  "update_project_album",
+  "add_photos_to_project_album",
+  "delete_project_album",
+  "request_export",
+  "get_export",
+  "get_develop_xmp",
+  "set_develop_xmp",
+  "import_photo",
+] as const;
+
+let accountCounter = 0;
+function uniqueAccountId(): string {
+  accountCounter += 1;
+  return `a00000000000000000000000${String(accountCounter).padStart(8, "0")}`;
+}
+
+function makeCtx(props: Props): ExecutionContext & { props: Props } {
+  return {
+    props,
+    waitUntil() {},
+    passThroughOnException() {},
+  } as unknown as ExecutionContext & { props: Props };
+}
+
+async function seedVault(
+  accountId: string,
+  overrides?: {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    obtained_at?: number;
+  },
+) {
+  const stub = testEnv.LR_VAULT.get(testEnv.LR_VAULT.idFromName(accountId));
+  await stub.putTokens({
+    access_token: overrides?.access_token ?? "valid-adobe-token",
+    refresh_token: overrides?.refresh_token ?? "valid-adobe-refresh",
+    expires_in: overrides?.expires_in ?? 86400,
+    obtained_at: overrides?.obtained_at ?? Math.floor(Date.now() / 1000),
+  });
+  return stub;
+}
+
+function mockFetch(
+  handler: (url: URL, init: RequestInit | undefined, request: Request) => Response | Promise<Response>,
+) {
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const req = input instanceof Request ? input : new Request(String(input), init);
+    return await handler(new URL(req.url), init, req);
+  });
+}
+
+function mcpRequest(
+  body: Record<string, unknown>,
+  opts: {
+    headers?: Record<string, string>;
+    host?: string;
+    origin?: string | null;
+    accept?: string;
+  } = {},
+): Request {
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    Accept: opts.accept ?? "application/json, text/event-stream",
+    Host: opts.host ?? HOST,
+    ...(opts.headers ?? {}),
+  });
+  if (opts.origin !== undefined && opts.origin !== null) {
+    headers.set("Origin", opts.origin);
+  }
+  return new Request(`${PUBLIC_ORIGIN}/mcp`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+}
+
+async function parseJsonRpcResponse(res: Response): Promise<{
+  result?: Record<string, unknown>;
+  error?: Record<string, unknown>;
+}> {
+  const ct = res.headers.get("content-type") ?? "";
+  const text = await res.text();
+  if (ct.includes("application/json")) {
+    return JSON.parse(text) as { result?: Record<string, unknown>; error?: Record<string, unknown> };
+  }
+  if (ct.includes("text/event-stream")) {
+    const dataLine = text
+      .split(/\r?\n/)
+      .find((line) => line.startsWith("data:"));
+    if (!dataLine) throw new Error(`No data line in SSE response: ${text}`);
+    return JSON.parse(dataLine.slice(5).trim()) as {
+      result?: Record<string, unknown>;
+      error?: Record<string, unknown>;
+    };
+  }
+  throw new Error(`Unexpected Content-Type ${ct}: ${text}`);
+}
+
+async function callMcpTool(
+  accountId: string,
+  name: string,
+  args: Record<string, unknown> = {},
+  opts: { envOverride?: Env; origin?: string | null; accept?: string } = {},
+) {
+  const props: Props = {
+    accountId,
+    email: "alice@example.com",
+    grantCreatedAt: Math.floor(Date.now() / 1000),
+  };
+  const req = mcpRequest(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    },
+    { origin: opts.origin, accept: opts.accept },
+  );
+  return handleMcpRequest(req, opts.envOverride ?? testEnv, makeCtx(props));
+}
+
+describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("advertises full serverInfo, icons, and 3-layer steering on initialize", async () => {
+    const accountId = uniqueAccountId();
+    const props: Props = {
+      accountId,
+      email: "alice@example.com",
+      grantCreatedAt: Math.floor(Date.now() / 1000),
+    };
+    const res = await handleMcpRequest(
+      mcpRequest({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "test-client", version: "1.0.0" },
+        },
+      }),
+      testEnv,
+      makeCtx(props),
+    );
+    expect(res.status).toBe(200);
+    const body = await parseJsonRpcResponse(res);
+    const result = body.result as {
+      serverInfo: {
+        name: string;
+        title?: string;
+        version: string;
+        description?: string;
+        websiteUrl?: string;
+        icons?: Array<{ src: string; mimeType?: string; sizes?: string[] }>;
+      };
+      capabilities?: { tools?: { listChanged?: boolean } };
+      instructions?: string;
+    };
+
+    expect(result.capabilities?.tools?.listChanged).toBe(false);
+    expect(result.serverInfo.name).toBe("lightroom");
+    expect(result.serverInfo.title).toBe("Lightroom MCP");
+    expect(result.serverInfo.version).toBe("1.0.0");
+    expect(result.serverInfo.description).toBe(SERVER_DESCRIPTION);
+    expect(result.serverInfo.websiteUrl).toBe(PUBLIC_ORIGIN);
+    expect(result.serverInfo.icons).toEqual([
+      { src: `${PUBLIC_ORIGIN}/icon.svg`, mimeType: "image/svg+xml", sizes: ["any"] },
+      { src: `${PUBLIC_ORIGIN}/icon.png`, mimeType: "image/png", sizes: ["512x512"] },
+    ]);
+
+    const instructions = result.instructions ?? "";
+    expect(instructions).toContain("Lightroom (cloud) catalog");
+    expect(instructions).toContain("Creative Cloud");
+    expect(instructions).toContain("Firefly");
+    expect(instructions).toContain("Express");
+    expect(instructions).toContain("Stock");
+    expect(instructions).toContain("Fonts");
+    expect(instructions).toContain("list_albums");
+    expect(instructions).toContain("list_photos");
+    expect(instructions).toContain("view_photos");
+    expect(instructions).toContain("set_develop_xmp");
+    expect(instructions).toContain("import_photo");
+    expect(instructions).toContain("does NOT support deleting catalog assets");
+    expect(instructions).not.toMatch(/\blr_[a-z_]+\b/);
+    expect(instructions).not.toContain("lr_login");
+    expect(instructions).not.toContain("lr_download_photos");
+  });
+
+  it("lists all 19 idiomatic tools with explicit 4-boolean annotations, icons, prefixes, and outputSchemas", async () => {
+    const accountId = uniqueAccountId();
+    const props: Props = {
+      accountId,
+      email: "alice@example.com",
+      grantCreatedAt: Math.floor(Date.now() / 1000),
+    };
+    const res = await handleMcpRequest(
+      mcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      testEnv,
+      makeCtx(props),
+    );
+    expect(res.status).toBe(200);
+    const body = await parseJsonRpcResponse(res);
+    const tools = (body.result as {
+      tools: Array<{
+        name: string;
+        title?: string;
+        description?: string;
+        inputSchema?: { type?: string; properties?: Record<string, { description?: string }> };
+        outputSchema?: { type?: string };
+        annotations?: Record<string, unknown>;
+        icons?: Array<{ src: string; mimeType?: string; sizes?: string[] }>;
+      }>;
+    }).tools;
+
+    expect(tools).toHaveLength(19);
+    const names = tools.map((t) => t.name);
+    expect(new Set(names)).toEqual(new Set(EXPECTED_TOOL_NAMES));
+    expect(new Set(names)).toEqual(new Set(TOOL_NAMES));
+
+    // Zero legacy lr_* or nonexistent Partner API tool names
+    for (const name of names) {
+      expect(name.startsWith("lr_")).toBe(false);
+    }
+    expect(names).not.toContain("lr_login");
+    expect(names).not.toContain("lr_download_photos");
+    expect(names).not.toContain("delete_photo");
+    expect(names).not.toContain("remove_from_album");
+
+    for (const tool of tools) {
+      const expectedAnn = TOOL_ANNOTATIONS[tool.name as keyof typeof TOOL_ANNOTATIONS];
+      expect(tool.title).toBe(expectedAnn.title);
+      expect(tool.title).toContain("Lightroom");
+      expect(tool.description?.startsWith(TOOL_PREFIX)).toBe(true);
+      expect(tool.description).not.toMatch(/\blr_[a-z_]+\b/);
+      expect(tool.icons).toEqual([
+        { src: `${PUBLIC_ORIGIN}/icon.svg`, mimeType: "image/svg+xml", sizes: ["any"] },
+        { src: `${PUBLIC_ORIGIN}/icon.png`, mimeType: "image/png", sizes: ["512x512"] },
+      ]);
+
+      // All 4 booleans explicitly declared (never omitted/undefined)
+      expect(tool.annotations).toEqual({
+        title: expectedAnn.title,
+        readOnlyHint: expectedAnn.readOnlyHint,
+        destructiveHint: expectedAnn.destructiveHint,
+        idempotentHint: expectedAnn.idempotentHint,
+        openWorldHint: expectedAnn.openWorldHint,
+      });
+
+      // Every input property has a description
+      expect(tool.inputSchema?.type).toBe("object");
+      for (const [param, schema] of Object.entries(tool.inputSchema?.properties ?? {})) {
+        expect(schema.description, `${tool.name}.${param} missing description`).toBeTruthy();
+      }
+
+      // 18 non-image tools define outputSchema; view_photos omits it per KTD7
+      if (tool.name === "view_photos") {
+        expect(tool.outputSchema).toBeUndefined();
+      } else {
+        expect(tool.outputSchema?.type, `${tool.name} missing outputSchema`).toBe("object");
+      }
+    }
+  });
+
+  describe("custom-domain Host, Origin, and ALLOWED_EMAILS validation (AE1, AE4)", () => {
+    const props = (): Props => ({
+      accountId: uniqueAccountId(),
+      email: "alice@example.com",
+      grantCreatedAt: Math.floor(Date.now() / 1000),
+    });
+    const listBody = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} };
+
+    it("allows absent Origin, HTTPS origins, and loopback HTTP origins", async () => {
+      for (const origin of [
+        null,
+        "https://claude.ai",
+        "https://chatgpt.com",
+        "http://localhost:6274",
+        "http://127.0.0.1:6274",
+        "http://[::1]:6274",
+      ]) {
+        const res = await handleMcpRequest(
+          mcpRequest(listBody, { origin }),
+          testEnv,
+          makeCtx(props()),
+        );
+        expect(res.status, `origin=${origin}`).toBe(200);
+        expect(res.headers.get("Access-Control-Expose-Headers")).toContain("WWW-Authenticate");
+      }
+    });
+
+    it("rejects Origin: null, remote plain http:, malformed origins, and spoofed Host with 403", async () => {
+      for (const origin of [
+        "null",
+        "",
+        "http://evil.example",
+        "http://192.168.1.5:8080",
+        "https://claude.ai/extra-path",
+        "javascript:alert(1)",
+        "not-a-url",
+      ]) {
+        const res = await handleMcpRequest(
+          mcpRequest(listBody, { origin }),
+          testEnv,
+          makeCtx(props()),
+        );
+        expect(res.status, `origin=${origin}`).toBe(403);
+      }
+
+      const badHost = await handleMcpRequest(
+        mcpRequest(listBody, { host: "evil.example", origin: "https://claude.ai" }),
+        testEnv,
+        makeCtx(props()),
+      );
+      expect(badHost.status).toBe(403);
+    });
+
+    it("enforces fail-closed ALLOWED_EMAILS on /mcp without wiping DO tokens", async () => {
+      const accountId = uniqueAccountId();
+      const stub = await seedVault(accountId);
+      const restrictedEnv: Env = { ...testEnv, ALLOWED_EMAILS: "bob@example.com" };
+      const res = await handleMcpRequest(
+        mcpRequest(listBody),
+        restrictedEnv,
+        makeCtx({
+          accountId,
+          email: "alice@example.com",
+          grantCreatedAt: Math.floor(Date.now() / 1000),
+        }),
+      );
+      expect(res.status).toBe(403);
+      expect(await stub.getAccessToken()).toBe("valid-adobe-token");
+    });
+  });
+
+  it("isolates partial failures, bounds concurrency <= 4, and enforces 3.5 MB base64 budget in view_photos (AE5)", async () => {
+    const accountId = uniqueAccountId();
+    await seedVault(accountId);
+
+    const id1 = "11111111111111111111111111111101";
+    const id2 = "11111111111111111111111111111102";
+    const idMissing = "11111111111111111111111111111103";
+    const idVideo = "11111111111111111111111111111104";
+    const id3 = "11111111111111111111111111111105";
+    const id4 = "11111111111111111111111111111106";
+
+    // ~1.2 MB raw each -> ~1.6 MB base64 each -> 2 fit within 3.5 MB, 3rd would exceed 3.5 MB
+    const bigJpeg = new Uint8Array(1_200_000);
+    bigJpeg.fill(0xab);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    mockFetch(async (url) => {
+      if (url.origin !== LIGHTROOM_API_ORIGIN) {
+        return new Response("unexpected origin", { status: 500 });
+      }
+      if (url.pathname === "/v2/catalog") {
+        return lrJsonResponse(mockAdobeCatalog());
+      }
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await Promise.resolve();
+        if (url.pathname.includes(idMissing)) {
+          return lrJsonResponse({ code: 404, description: "Not found" }, 404);
+        }
+        if (url.pathname.includes(idVideo)) {
+          return lrJsonResponse({ code: 404, description: "No 2048 rendition for video" }, 404);
+        }
+        return new Response(bigJpeg.slice(), {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg" },
+        });
+      } finally {
+        inFlight -= 1;
+      }
+    });
+
+    const res = await callMcpTool(accountId, "view_photos", {
+      asset_ids: [id1, idMissing, idVideo, id2, id3, id4],
+      size: "2048",
+    });
+    expect(res.status).toBe(200);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+
+    const rpc = await parseJsonRpcResponse(res);
+    const toolResult = rpc.result as {
+      isError?: boolean;
+      content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+    };
+    expect(toolResult.isError).not.toBe(true);
+
+    const images = toolResult.content.filter((c) => c.type === "image");
+    const texts = toolResult.content.filter((c) => c.type === "text");
+    expect(images).toHaveLength(2);
+    const totalBase64 = images.reduce((sum, img) => sum + (img.data?.length ?? 0), 0);
+    expect(totalBase64).toBeLessThanOrEqual(MAX_VIEW_BASE64_BYTES);
+    expect(totalBase64).toBeGreaterThan(3_000_000);
+
+    const summary = texts.map((t) => t.text ?? "").join("\n");
+    expect(summary).toContain(id1);
+    expect(summary).toContain(id2);
+    expect(summary).toContain(idMissing);
+    expect(summary).toContain(idVideo);
+    expect(summary).toContain("omitted_asset_ids");
+    expect(summary).toContain(id3);
+    expect(summary).toContain(id4);
+    expect(summary).toContain("view_photos");
+    expect(summary).not.toContain("lr_view_photos");
+  });
+
+  it("returns conforming structuredContent + TextContent across read, album, and export tools", async () => {
+    const accountId = uniqueAccountId();
+    await seedVault(accountId);
+
+    const folder = mockAdobeAlbum({
+      id: TEST_IDS.projectSetId,
+      subtype: "collection_set",
+      payload: { name: "Trips" },
+    });
+    const child = mockAdobeAlbum({
+      id: TEST_IDS.albumId,
+      subtype: "collection",
+      payload: { name: "Busan", parent: { id: TEST_IDS.projectSetId } },
+    });
+
+    mockFetch((url, init, req) => {
+      const method = (init?.method ?? req.method).toUpperCase();
+      if (url.pathname === "/v2/account") {
+        return lrJsonResponse(mockAdobeAccount({ id: accountId }));
+      }
+      if (url.pathname === "/v2/catalog") {
+        return lrJsonResponse(mockAdobeCatalog());
+      }
+      if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/albums` && method === "GET") {
+        return lrJsonResponse(mockAdobePage([folder, child]));
+      }
+      if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets` && method === "GET") {
+        return lrJsonResponse(mockAdobePage([mockAdobeAsset({ id: TEST_IDS.assetId1 })]));
+      }
+      if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}` && method === "GET") {
+        return lrJsonResponse(mockAdobeAsset({ id: TEST_IDS.assetId1 }));
+      }
+      if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/xmp/develop` && method === "GET") {
+        return new Response(mockDevelopXmp({ exposure: "+0.75" }), {
+          status: 200,
+          headers: { "Content-Type": "application/rdf+xml" },
+        });
+      }
+      if (/^\/v2\/catalogs\/[a-f0-9]{32}\/albums\/[a-f0-9]{32}$/.test(url.pathname) && method === "PUT") {
+        return new Response(null, { status: 201 });
+      }
+      if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/exports` && method === "POST") {
+        return lrJsonResponse({ id: "exp-123" }, 202);
+      }
+      if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/exports/exp-123` && method === "GET") {
+        return new Response(new Uint8Array([0xff, 0xd8, 0xff]), {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg" },
+        });
+      }
+      return new Response(`Unhandled mock: ${method} ${url.href}`, { status: 404 });
+    });
+
+    // 1. get_account
+    const accountRes = await parseJsonRpcResponse(await callMcpTool(accountId, "get_account"));
+    const accountOut = (accountRes.result as { structuredContent: { account: { email: string } } }).structuredContent;
+    expect(accountOut.account.email).toBe("alice@example.com");
+
+    // 2. list_albums (with nested folder path)
+    const albumsRes = await parseJsonRpcResponse(await callMcpTool(accountId, "list_albums", { query: "busan" }));
+    const albumsOut = (albumsRes.result as {
+      structuredContent: { albums: Array<{ id: string; path: string }>; total_returned: number };
+    }).structuredContent;
+    expect(albumsOut.total_returned).toBe(1);
+    expect(albumsOut.albums[0].path).toBe("Trips / Busan");
+
+    // 3. list_photos
+    const photosRes = await parseJsonRpcResponse(await callMcpTool(accountId, "list_photos", { limit: 10 }));
+    const photosOut = (photosRes.result as {
+      structuredContent: { items: Array<{ id: string }>; total_returned: number; has_more: boolean };
+    }).structuredContent;
+    expect(photosOut.total_returned).toBe(1);
+    expect(photosOut.items[0].id).toBe(TEST_IDS.assetId1);
+    expect(photosOut.has_more).toBe(false);
+
+    // 4. get_photo
+    const photoRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "get_photo", { asset_id: TEST_IDS.assetId1, develop_mode: "summary" }),
+    );
+    const photoOut = (photoRes.result as {
+      structuredContent: { asset: { id: string; develop: { summary: { Exposure2012: number } } } };
+    }).structuredContent;
+    expect(photoOut.asset.id).toBe(TEST_IDS.assetId1);
+    expect(photoOut.asset.develop.summary.Exposure2012).toBe(0.75);
+
+    // 5. create_project_album
+    const createdRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "create_project_album", { name: "Best of 2026" }),
+    );
+    const createdOut = (createdRes.result as {
+      structuredContent: { album: { name: string; subtype: string } };
+    }).structuredContent;
+    expect(createdOut.album.name).toBe("Best of 2026");
+    expect(createdOut.album.subtype).toBe("project");
+
+    // 6. request_export (C2PA export ready on probe) + get_export
+    const exportRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "request_export", {
+        asset_id: TEST_IDS.assetId1,
+        kind: "c2pa_export",
+        long_side: "4096",
+        include_actions: true,
+      }),
+    );
+    const exportOut = (exportRes.result as {
+      structuredContent: { status: string; export_handle: string; download_url: string };
+    }).structuredContent;
+    expect(exportOut.status).toBe("ready");
+    expect(exportOut.export_handle).toBeTruthy();
+    expect(exportOut.download_url).toMatch(/^https:\/\/lr\.example\.test\/download\//);
+
+    const getExportRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "get_export", { export_handle: exportOut.export_handle }),
+    );
+    const getExportOut = (getExportRes.result as {
+      structuredContent: { status: string; download_url: string };
+    }).structuredContent;
+    expect(getExportOut.status).toBe("ready");
+    expect(getExportOut.download_url).toMatch(/^https:\/\/lr\.example\.test\/download\//);
+  });
+
+  it("enforces XMP guardrails in get_develop_xmp and set_develop_xmp (AE8)", async () => {
+    const accountId = uniqueAccountId();
+    await seedVault(accountId);
+
+    const sourceXmp = mockDevelopXmp({
+      exposure: "+1.25",
+      includeCrop: true,
+      includeUpright: true,
+      includeMasks: true,
+      includeRetouch: true,
+    });
+    const targetXmp = mockDevelopXmp({ exposure: "0.0", includeCrop: true }).replace(
+      'crs:CropAngle="1.5"',
+      'crs:CropAngle="4.25"',
+    );
+    let putCalls = 0;
+    let uploadedXml = "";
+
+    mockFetch(async (url, init, req) => {
+      const method = (init?.method ?? req.method).toUpperCase();
+      if (url.pathname === "/v2/catalog") return lrJsonResponse(mockAdobeCatalog());
+      if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId2}/xmp/develop` && method === "GET") {
+        return new Response(sourceXmp, { status: 200 });
+      }
+      if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/xmp/develop` && method === "GET") {
+        return new Response(targetXmp, { status: 200 });
+      }
+      if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/xmp/develop` && method === "PUT") {
+        putCalls += 1;
+        uploadedXml = await req.text();
+        return new Response(null, { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    // Partial XML snippet rejected without calling PUT /xmp/develop
+    const badRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "set_develop_xmp", {
+        asset_id: TEST_IDS.assetId1,
+        xmp_xml: "<crs:Exposure2012>+1.0</crs:Exposure2012>",
+      }),
+    );
+    expect((badRes.result as { isError?: boolean }).isError).toBe(true);
+    expect(putCalls).toBe(0);
+
+    // Copy-from-asset strips source crop/upright/spot/mask geometry by default while preserving target crop
+    const copyRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "set_develop_xmp", {
+        asset_id: TEST_IDS.assetId1,
+        copy_from_asset_id: TEST_IDS.assetId2,
+      }),
+    );
+    const copyOut = (copyRes.result as {
+      structuredContent: { updated: boolean; mode: string; geometry_stripped: boolean };
+    }).structuredContent;
+    expect(copyOut.updated).toBe(true);
+    expect(copyOut.mode).toBe("copy_from_asset");
+    expect(copyOut.geometry_stripped).toBe(true);
+    expect(putCalls).toBe(1);
+    expect(uploadedXml).toContain('crs:Exposure2012="+1.25"');
+    expect(uploadedXml).toContain('crs:CropAngle="4.25"'); // target crop preserved
+    expect(uploadedXml).not.toContain("MaskGroupBasedCorrections");
+    expect(uploadedXml).not.toContain("RetouchAreas");
+    expect(uploadedXml).not.toContain("PerspectiveUpright");
+  });
+
+  it("enforces SSRF, content-type, quota, and orphan-free upload_session guardrails in import_photo (AE8)", async () => {
+    const accountId = uniqueAccountId();
+    await seedVault(accountId);
+
+    let storageUsed = 125_000_000_000;
+    const storageLimit = 1_000_000_000_000;
+    let putAssetCalls = 0;
+
+    mockFetch((url, init, req) => {
+      const method = (init?.method ?? req.method).toUpperCase();
+      if (url.origin === LIGHTROOM_API_ORIGIN) {
+        if (url.pathname === "/v2/account") {
+          return lrJsonResponse(
+            mockAdobeAccount({
+              id: accountId,
+              entitlement: { status: "subscriber", storage: { limit: storageLimit, used: storageUsed } },
+            }),
+          );
+        }
+        if (url.pathname === "/v2/catalog") {
+          return lrJsonResponse(mockAdobeCatalog());
+        }
+        if (/^\/v2\/catalogs\/[a-f0-9]{32}\/assets\/[a-f0-9]{32}$/.test(url.pathname) && method === "PUT") {
+          putAssetCalls += 1;
+          return new Response(null, { status: 201 });
+        }
+      }
+      if (url.origin === "https://photos.example") {
+        if (url.pathname === "/redirect.jpg") {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: "http://photos.example/insecure.jpg" },
+          });
+        }
+        if (url.pathname === "/page.html") {
+          return new Response("<html>not an image</html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        if (url.pathname === "/oversized.jpg") {
+          return new Response(new Uint8Array(2048), {
+            status: 200,
+            headers: { "Content-Type": "image/jpeg" },
+          });
+        }
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    // 1. Rejects HTTP redirect downgrade without creating an asset
+    const downgradeRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "import_photo", {
+        mode: "source_url",
+        source_url: "https://photos.example/redirect.jpg",
+        filename: "photo.jpg",
+      }),
+    );
+    expect((downgradeRes.result as { structuredContent: { status: string } }).structuredContent.status).toBe("rejected");
+
+    // 2. Rejects self-origin URL (PUBLIC_ORIGIN)
+    const selfOriginRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "import_photo", {
+        mode: "source_url",
+        source_url: `${PUBLIC_ORIGIN}/icon.png`,
+        filename: "icon.png",
+      }),
+    );
+    expect((selfOriginRes.result as { structuredContent: { status: string } }).structuredContent.status).toBe("rejected");
+
+    // 3. Rejects disallowed Content-Type
+    const badTypeRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "import_photo", {
+        mode: "source_url",
+        source_url: "https://photos.example/page.html",
+        filename: "page.jpg",
+      }),
+    );
+    expect((badTypeRes.result as { structuredContent: { status: string } }).structuredContent.status).toBe("rejected");
+
+    // 4. Rejects stream exceeding max_bytes
+    const oversizedRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "import_photo", {
+        mode: "source_url",
+        source_url: "https://photos.example/oversized.jpg",
+        filename: "big.jpg",
+        max_bytes: 512,
+      }),
+    );
+    expect((oversizedRes.result as { structuredContent: { status: string } }).structuredContent.status).toBe("rejected");
+
+    // 5. Rejects upload_session when storage quota is exhausted
+    storageUsed = storageLimit;
+    const fullRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "import_photo", {
+        mode: "upload_session",
+        filename: "new.jpg",
+        content_type: "image/jpeg",
+      }),
+    );
+    expect((fullRes.result as { structuredContent: { status: string } }).structuredContent.status).toBe("rejected");
+
+    // 6. upload_session with headroom mints 10-min signed PUT /upload/:token WITHOUT calling PUT /assets/{id}
+    //    and ALWAYS caps sealed maxBytes to 500 MiB when max_bytes is omitted.
+    storageUsed = 125_000_000_000;
+    const sessionRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "import_photo", {
+        mode: "upload_session",
+        filename: "sunset.jpg",
+        content_type: "image/jpeg",
+      }),
+    );
+    const sessionOut = (sessionRes.result as {
+      structuredContent: { status: string; asset_id: string; upload_url: string; max_chunk_bytes: number };
+    }).structuredContent;
+    expect(sessionOut.status).toBe("upload_ready");
+    expect(sessionOut.asset_id).toMatch(/^[a-f0-9]{32}$/);
+    expect(sessionOut.upload_url).toMatch(/^https:\/\/lr\.example\.test\/upload\//);
+    expect(sessionOut.max_chunk_bytes).toBe(95 * 1024 * 1024);
+
+    // Confirm token enforces 500 MiB ceiling even when max_bytes is omitted and Adobe headroom > 500 MiB
+    const sealedToken = sessionOut.upload_url.split("/upload/")[1] ?? "";
+    const opened = await openToken<{ exp: number; maxBytes?: number }>(
+      testEnv.ADOBE_CLIENT_SECRET,
+      "lr-mcp:transfer-v1",
+      sealedToken,
+    );
+    expect(opened.ok).toBe(true);
+    if (opened.ok) expect(opened.payload.maxBytes).toBe(500 * 1024 * 1024);
+
+    const oversizedChunkRes = await SELF.fetch(sessionOut.upload_url, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "image/jpeg",
+        "Content-Range": `bytes 0-9/${500 * 1024 * 1024 + 1}`,
+      },
+      body: new Uint8Array(10),
+    });
+    expect(oversizedChunkRes.status).toBe(413);
+
+    // Zero orphan PUT /assets/{id} calls across all rejections and deferred upload_session!
+    expect(putAssetCalls).toBe(0);
+  });
+
+  it("caps upload_session at 500 MiB when max_bytes is omitted and Adobe omits storage entitlement", async () => {
+    const accountId = uniqueAccountId();
+    await seedVault(accountId);
+    mockFetch((url) => {
+      if (url.origin === LIGHTROOM_API_ORIGIN) {
+        if (url.pathname === "/v2/account") {
+          return lrJsonResponse({ id: accountId, email: "alice@example.com" });
+        }
+        if (url.pathname === "/v2/catalog") {
+          return lrJsonResponse(mockAdobeCatalog());
+        }
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    const sessionRes = await parseJsonRpcResponse(
+      await callMcpTool(accountId, "import_photo", {
+        mode: "upload_session",
+        filename: "nostorage.jpg",
+        content_type: "image/jpeg",
+      }),
+    );
+    const sessionOut = (sessionRes.result as {
+      structuredContent: { status: string; upload_url: string };
+    }).structuredContent;
+    expect(sessionOut.status).toBe("upload_ready");
+
+    const sealedToken = sessionOut.upload_url.split("/upload/")[1] ?? "";
+    const opened = await openToken<{ exp: number; maxBytes?: number }>(
+      testEnv.ADOBE_CLIENT_SECRET,
+      "lr-mcp:transfer-v1",
+      sealedToken,
+    );
+    expect(opened.ok).toBe(true);
+    if (opened.ok) expect(opened.payload.maxBytes).toBe(500 * 1024 * 1024);
+
+    const oversizedChunkRes = await SELF.fetch(sessionOut.upload_url, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "image/jpeg",
+        "Content-Range": `bytes 0-9/${500 * 1024 * 1024 + 1}`,
+      },
+      body: new Uint8Array(10),
+    });
+    expect(oversizedChunkRes.status).toBe(413);
+  });
+
+  describe("deterministic JSON-mode 401 escape under Accept: application/json, text/event-stream (AE2)", () => {
+    it("returns HTTP 401 + RFC 9728 WWW-Authenticate when DO has no Adobe tokens (preflight)", async () => {
+      const accountId = uniqueAccountId();
+      const res = await callMcpTool(accountId, "get_account", {}, {
+        origin: "https://claude.ai",
+        accept: "application/json, text/event-stream",
+      });
+      expect(res.status).toBe(401);
+      expect(res.headers.get("Content-Type")).toContain("application/json");
+      const wwwAuth = res.headers.get("WWW-Authenticate") ?? "";
+      expect(wwwAuth).toContain('Bearer realm="OAuth"');
+      expect(wwwAuth).toContain('error="invalid_token"');
+      expect(wwwAuth).toContain(`resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"`);
+      expect(wwwAuth).toContain('scope="lightroom"');
+      expect(res.headers.get("Access-Control-Expose-Headers")).toContain("WWW-Authenticate");
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toBe("invalid_token");
+    });
+
+    it("returns HTTP 401 + RFC 9728 WWW-Authenticate when reactive mid-tool 401 hits Adobe invalid_grant", async () => {
+      const accountId = uniqueAccountId();
+      await seedVault(accountId, { access_token: "revoked-at-adobe" });
+
+      mockFetch((url) => {
+        if (url.origin === LIGHTROOM_API_ORIGIN && url.pathname === "/v2/account") {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        if (url.origin === ADOBE_IMS_ORIGIN && url.pathname === "/ims/token/v3") {
+          return new Response(
+            JSON.stringify({ error: "invalid_grant", error_description: "Refresh token revoked" }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 404 });
+      });
+
+      const res = await callMcpTool(accountId, "get_account", {}, {
+        origin: "https://claude.ai",
+        accept: "application/json, text/event-stream",
+      });
+      expect(res.status).toBe(401);
+      expect(res.headers.get("Content-Type")).toContain("application/json");
+      const wwwAuth = res.headers.get("WWW-Authenticate") ?? "";
+      expect(wwwAuth).toContain(`resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"`);
+      expect(wwwAuth).toContain('scope="lightroom"');
+      expect(res.headers.get("Access-Control-Expose-Headers")).toContain("WWW-Authenticate");
+    });
+  });
+
+  it("wires Worker entrypoint routes (/, RFC 9728 discovery, unauthenticated /mcp 401)", async () => {
+    const landing = await SELF.fetch(`${PUBLIC_ORIGIN}/`);
+    expect(landing.status).toBe(200);
+    expect(landing.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(landing.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+    expect(await landing.text()).toContain(`${PUBLIC_ORIGIN}/mcp`);
+
+    const prm = await SELF.fetch(`${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp`);
+    expect(prm.status).toBe(200);
+    const prmJson = (await prm.json()) as {
+      resource: string;
+      resource_name: string;
+      scopes_supported: string[];
+    };
+    expect(prmJson.resource).toBe(`${PUBLIC_ORIGIN}/mcp`);
+    expect(prmJson.resource_name).toBe("Lightroom MCP");
+    expect(prmJson.scopes_supported).toEqual(["lightroom"]);
+
+    const unauth = await SELF.fetch(`${PUBLIC_ORIGIN}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("WWW-Authenticate")).toContain("oauth-protected-resource");
+
+    // Pre-OAuth Origin validation rejects invalid origins with 403 even unauthenticated & on OPTIONS
+    const badUnauthOrigin = await SELF.fetch(`${PUBLIC_ORIGIN}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "http://evil.example" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(badUnauthOrigin.status).toBe(403);
+
+    const badPreflightOrigin = await SELF.fetch(`${PUBLIC_ORIGIN}/mcp`, {
+      method: "OPTIONS",
+      headers: { Origin: "http://evil.example" },
+    });
+    expect(badPreflightOrigin.status).toBe(403);
+  });
+
+  describe("pre-ship hardening regressions", () => {
+    it("enforces 4 MiB request cap (413) and lightroom scope check (403 insufficient_scope) on /mcp", async () => {
+      const accountId = uniqueAccountId();
+      const props: Props = {
+        accountId,
+        email: "alice@example.com",
+        grantCreatedAt: Math.floor(Date.now() / 1000),
+      };
+
+      // Missing lightroom scope in ctx.auth -> 403 insufficient_scope
+      const wrongScopeCtx = {
+        ...makeCtx(props),
+        auth: {
+          token: "tok",
+          audience: `${PUBLIC_ORIGIN}/mcp`,
+          scope: ["other"],
+        },
+      };
+      const scopeRes = await handleMcpRequest(
+        mcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        testEnv,
+        wrongScopeCtx,
+      );
+      expect(scopeRes.status).toBe(403);
+      expect(scopeRes.headers.get("WWW-Authenticate")).toContain('error="insufficient_scope"');
+
+      // Declared Content-Length > 4 MiB -> 413
+      const declaredTooLarge = new Request(`${PUBLIC_ORIGIN}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Host: HOST,
+          "Content-Length": String(MAX_MCP_REQUEST_BODY_BYTES + 1),
+        },
+        body: "{}",
+      });
+      const res1 = await handleMcpRequest(declaredTooLarge, testEnv, makeCtx(props));
+      expect(res1.status).toBe(413);
+
+      // Chunked stream > 4 MiB without Content-Length -> 413
+      const chunk = new Uint8Array(1024 * 1024).fill(0x20);
+      const bigStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 0; i < 5; i++) controller.enqueue(chunk);
+          controller.close();
+        },
+      });
+      const streamedTooLarge = new Request(`${PUBLIC_ORIGIN}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Host: HOST },
+        body: bigStream,
+      });
+      const res2 = await handleMcpRequest(streamedTooLarge, testEnv, makeCtx(props));
+      expect(res2.status).toBe(413);
+    });
+
+    it("does not enter a 401 reauth loop when IMS refresh succeeds but Lightroom still returns 401", async () => {
+      const accountId = uniqueAccountId();
+      await seedVault(accountId, { access_token: "stale-tok" });
+
+      mockFetch((url) => {
+        if (url.origin === ADOBE_IMS_ORIGIN && url.pathname === "/ims/token/v3") {
+          return Response.json({
+            access_token: "fresh-ims-tok",
+            refresh_token: "fresh-ims-rt",
+            expires_in: 86400,
+          });
+        }
+        if (url.origin === LIGHTROOM_API_ORIGIN && url.pathname === "/v2/account") {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        return new Response("unexpected", { status: 404 });
+      });
+
+      const res = await callMcpTool(accountId, "get_account");
+      expect(res.status).toBe(200);
+      const rpc = await parseJsonRpcResponse(res);
+      expect((rpc.result as { isError?: boolean }).isError).toBe(true);
+    });
+
+    it("list_albums with include_counts filters, sorts by full path, and slices BEFORE counting", async () => {
+      const accountId = uniqueAccountId();
+      await seedVault(accountId);
+      const albumZ = mockAdobeAlbum({ id: TEST_IDS.assetId1, subtype: "collection", payload: { name: "Zebra" } });
+      const albumA = mockAdobeAlbum({ id: TEST_IDS.assetId2, subtype: "collection", payload: { name: "Alpha" } });
+      const countedIds: string[] = [];
+
+      mockFetch((url) => {
+        if (url.pathname === "/v2/catalog") return lrJsonResponse(mockAdobeCatalog());
+        if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/albums`) {
+          return lrJsonResponse(mockAdobePage([albumZ, albumA]));
+        }
+        const match = /^\/v2\/catalogs\/[a-f0-9]{32}\/albums\/([a-f0-9]{32})\/assets$/.exec(url.pathname);
+        if (match) {
+          countedIds.push(match[1]);
+          return lrJsonResponse(mockAdobePage([mockAdobeAsset()]));
+        }
+        return new Response("unexpected", { status: 404 });
+      });
+
+      const res = await parseJsonRpcResponse(
+        await callMcpTool(accountId, "list_albums", { include_counts: true, limit: 1 }),
+      );
+      const out = (res.result as {
+        structuredContent: { albums: Array<{ id: string; name: string; assetCount: number }> };
+      }).structuredContent;
+      expect(out.albums).toHaveLength(1);
+      expect(out.albums[0].name).toBe("Alpha");
+      expect(out.albums[0].assetCount).toBe(1);
+      expect(countedIds).toEqual([TEST_IDS.assetId2]);
+    });
+
+    it("view_photos keeps smaller subsequent images after an oversized first image and returns isError when all fail", async () => {
+      const accountId = uniqueAccountId();
+      await seedVault(accountId);
+      const hugeId = "22222222222222222222222222222201";
+      const smallId = "22222222222222222222222222222202";
+      const cancelHuge = vi.fn();
+
+      mockFetch((url) => {
+        if (url.pathname === "/v2/catalog") return lrJsonResponse(mockAdobeCatalog());
+        if (url.pathname.includes(hugeId)) {
+          return new Response(new ReadableStream({ cancel: cancelHuge }), {
+            status: 200,
+            headers: {
+              "Content-Type": "image/jpeg",
+              "Content-Length": String(4_000_000),
+            },
+          });
+        }
+        if (url.pathname.includes(smallId)) {
+          return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+            status: 200,
+            headers: { "Content-Type": "image/jpeg" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      });
+
+      const mixedRpc = await parseJsonRpcResponse(
+        await callMcpTool(accountId, "view_photos", { asset_ids: [hugeId, smallId], size: "2048" }),
+      );
+      const mixed = mixedRpc.result as {
+        isError?: boolean;
+        content: Array<{ type: string; text?: string }>;
+      };
+      expect(mixed.isError).not.toBe(true);
+      expect(mixed.content.filter((c) => c.type === "image")).toHaveLength(1);
+      expect(mixed.content[0].text).toContain(smallId);
+      expect(mixed.content[0].text).toContain(hugeId);
+      expect(cancelHuge).toHaveBeenCalledTimes(1);
+
+      // All requested photos fail -> isError: true
+      const failRpc = await parseJsonRpcResponse(
+        await callMcpTool(accountId, "view_photos", {
+          asset_ids: ["22222222222222222222222222222203", "22222222222222222222222222222204"],
+        }),
+      );
+      expect((failRpc.result as { isError?: boolean }).isError).toBe(true);
+    });
+
+    it("enforces album input validation, preserves filename across pending export_handle, and emits JSON text fallback", async () => {
+      const accountId = uniqueAccountId();
+      await seedVault(accountId);
+      let probeCalls = 0;
+
+      mockFetch((url, init, req) => {
+        const method = (init?.method ?? req.method).toUpperCase();
+        if (url.pathname === "/v2/catalog") return lrJsonResponse(mockAdobeCatalog());
+        if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets` && method === "GET") {
+          return lrJsonResponse(
+            mockAdobePage([mockAdobeAsset({ id: TEST_IDS.assetId1 }), mockAdobeAsset({ id: TEST_IDS.assetId2 })]),
+          );
+        }
+        if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/exports` && method === "POST") {
+          return lrJsonResponse({ id: "exp-pending" }, 202);
+        }
+        if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/exports/exp-pending` && method === "GET") {
+          probeCalls += 1;
+          // Stay pending during request_export polling, ready on get_export
+          return new Response(null, { status: probeCalls <= 4 ? 202 : 200 });
+        }
+        if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId2}/xmp/develop` && method === "GET") {
+          return new Response(JSON.stringify({ code: 1000, errors: { asset: ["not found"] } }), {
+            status: 404,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("unexpected", { status: 404 });
+      });
+
+      // 1. Rejects javascript: remote_href
+      const badHref = await parseJsonRpcResponse(
+        await callMcpTool(accountId, "create_project_album", {
+          name: "Bad",
+          remote_href: "javascript:alert(1)",
+        }),
+      );
+      expect((badHref.result as { isError?: boolean }).isError).toBe(true);
+
+      // 2. Rejects both items and asset_ids in add_photos_to_project_album
+      const bothInputs = await parseJsonRpcResponse(
+        await callMcpTool(accountId, "add_photos_to_project_album", {
+          album_id: TEST_IDS.projectAlbumId,
+          asset_ids: [TEST_IDS.assetId1],
+          items: [{ asset_id: TEST_IDS.assetId2 }],
+        }),
+      );
+      expect((bothInputs.result as { isError?: boolean }).isError).toBe(true);
+
+      // 3. Rejects invalid non-lex64 order key
+      const badOrder = await parseJsonRpcResponse(
+        await callMcpTool(accountId, "add_photos_to_project_album", {
+          album_id: TEST_IDS.projectAlbumId,
+          items: [{ asset_id: TEST_IDS.assetId1, order: "bad order!" }],
+        }),
+      );
+      expect((badOrder.result as { isError?: boolean }).isError).toBe(true);
+
+      // 4. list_photos includes next_cursor in text summary AND serialized JSON fallback
+      const listRes = await parseJsonRpcResponse(
+        await callMcpTool(accountId, "list_photos", { limit: 1 }),
+      );
+      const listResult = listRes.result as {
+        content: Array<{ type: string; text: string }>;
+        structuredContent: { next_cursor: string };
+      };
+      expect(listResult.structuredContent.next_cursor).toBeTruthy();
+      expect(listResult.content[0].text).toContain(listResult.structuredContent.next_cursor);
+      expect(listResult.content.length).toBeGreaterThanOrEqual(2);
+      expect(JSON.parse(listResult.content[1].text)).toEqual(listResult.structuredContent);
+
+      // 5. get_develop_xmp returns isError on errors.asset 404
+      const missingXmp = await parseJsonRpcResponse(
+        await callMcpTool(accountId, "get_develop_xmp", { asset_id: TEST_IDS.assetId2 }),
+      );
+      expect((missingXmp.result as { isError?: boolean }).isError).toBe(true);
+
+      // 6. Pending request_export preserves filename inside export_handle -> get_export download token
+      const reqExp = await parseJsonRpcResponse(
+        await callMcpTool(accountId, "request_export", {
+          asset_id: TEST_IDS.assetId1,
+          kind: "c2pa_export",
+          filename: "SunsetPrint.jpg",
+        }),
+      );
+      const reqOut = (reqExp.result as {
+        structuredContent: { status: string; export_handle: string };
+      }).structuredContent;
+      expect(reqOut.status).toBe("pending");
+
+      const getExp = await parseJsonRpcResponse(
+        await callMcpTool(accountId, "get_export", { export_handle: reqOut.export_handle }),
+      );
+      const getOut = (getExp.result as {
+        structuredContent: { status: string; download_url: string };
+      }).structuredContent;
+      expect(getOut.status).toBe("ready");
+      const token = getOut.download_url.split("/download/")[1]!;
+      const opened = await openToken<{ filename?: string; exp: number }>(
+        testEnv.ADOBE_CLIENT_SECRET,
+        "lr-mcp:transfer-v1",
+        token,
+      );
+      expect(opened.ok).toBe(true);
+      if (opened.ok) expect(opened.payload.filename).toBe("SunsetPrint.jpg");
+    });
+  });
+});

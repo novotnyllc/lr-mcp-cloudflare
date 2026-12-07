@@ -1,21 +1,14 @@
-import { bindings, defineConfig, defineContainer, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 // Deployment-specific values come from the environment (GitHub repository variables in CI),
-// so this file holds nothing about any one deployment. See the README's setup steps.
+// so this file holds nothing about any one deployment.
 declare const process: { env: Record<string, string | undefined> };
 const setting = (name: string): string => {
   const value = process.env[name];
-  if (!value) throw new Error(`Set ${name} (see README, "Fork and configure").`);
+  if (!value) throw new Error(`Set ${name} before deploying.`);
   return value;
 };
-
-const lrMcp = defineContainer({
-  name: "lr-mcp",
-  image: { dockerfile: "./container/Dockerfile" },
-  instanceType: "lite",
-  maxInstances: 10, // one instance per signed-in person
-});
 
 export default defineConfig({
   // The account comes from CLOUDFLARE_ACCOUNT_ID, or from your `cf` login when it has one account.
@@ -26,24 +19,24 @@ export default defineConfig({
       name: "lr-mcp",
       entrypoint,
       compatibilityDate: "2026-12-01",
-      // Required for CIMD: the OAuth library fetches apps' metadata documents, and this keeps those fetches public-only.
+      // Required for CIMD and import_photo source_url: keeps outbound Worker fetches public-only.
       compatibilityFlags: ["global_fetch_strictly_public"],
       domains: [hostname],
       workersDev: false,
       previewUrls: false,
       observability: { enabled: true },
+      triggers: [
+        triggers.scheduled({ schedule: "0 3 * * *" }),
+      ],
       exports: {
-        LrMcp: exports.durableObject({ storage: "sqlite", container: lrMcp }),
+        LrVault: exports.durableObject({ storage: "sqlite" }),
       },
       env: {
-        LR_MCP: bindings.durableObject({ worker: "lr-mcp", exportName: "LrMcp" }),
-        STATE: bindings.kv({ id: setting("LR_STATE_KV_ID") }),
+        LR_VAULT: bindings.durableObject({ worker: "lr-mcp", exportName: "LrVault" }),
         OAUTH_KV: bindings.kv({ id: setting("LR_OAUTH_KV_ID") }),
         PUBLIC_ORIGIN: bindings.text(`https://${hostname}`),
-        // ADOBE_CLIENT_ID, ADOBE_CLIENT_SECRET and ALLOWED_EMAILS are secrets set by scripts/set-secrets.sh
-        // after the first deploy; declaring them here would block that deploy until they exist.
+        // ADOBE_CLIENT_ID, ADOBE_CLIENT_SECRET, and ALLOWED_EMAILS are configured as Cloudflare Worker secrets.
       },
     };
   },
-  containers: [lrMcp],
 });
