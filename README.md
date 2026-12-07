@@ -1,13 +1,13 @@
 # lr-mcp-cloudflare
 
-Runs [lr-mcp](https://github.com/longfin/lr-mcp), an MCP server for the Adobe Lightroom (cloud) Partner API, on Cloudflare so web chat apps such as claude.ai and ChatGPT can use it, not only apps on your own computer. Each person signs in with their own Adobe account and sees only their own catalog. A daily GitHub Action redeploys whenever lr-mcp publishes a new release.
+Runs [lr-mcp](https://github.com/longfin/lr-mcp), an MCP server for the Adobe Lightroom (cloud) Partner API, on Cloudflare so any AI app that supports remote MCP servers (Claude, ChatGPT, Grok, Gemini, Meta AI, Mistral, Perplexity, Copilot and others) and any local agent can use it, not only apps on your own computer. Each person signs in with their own Adobe account and sees only their own catalog. A daily GitHub Action redeploys whenever lr-mcp publishes a new release.
 
 This repository is only the deployment wrapper. lr-mcp itself is installed unchanged from PyPI. Neither project is affiliated with Adobe.
 
 ## How it works
 
 ```
-claude.ai / ChatGPT ─▶ MCP portal (mcp.example.com)  ─▶ Worker (lr.example.com) ─▶ Container per person:
+AI apps, agents     ─▶ MCP portal (mcp.example.com)  ─▶ Worker (lr.example.com) ─▶ Container per person:
                        Cloudflare Access: who may       ├─ /authorize: consent,        lr-mcp over HTTP
                        connect at all (optional)        │  then Adobe sign-in              │
                                                         ├─ allow-list (ALLOWED_EMAILS)     │
@@ -79,12 +79,23 @@ In the Cloudflare dashboard, go to **Zero Trust → Access controls → MCP Port
 1. **MCP servers → Add MCP server:** HTTP URL `https://lr.example.com/mcp`, OAuth credentials **Automatic**. Save and connect, then sign in with Adobe. That admin sign-in is only used to read the tool list.
 2. **Add server portal:** custom domain `mcp.example.com`, add the Lightroom server, and leave **Require user auth** on so each person uses their own Adobe account.
 3. Add an Access policy allowing the same emails as `ALLOWED_EMAILS`.
+4. Under the portal application's **Advanced settings → Managed OAuth**, allow localhost and loopback clients (local agents) and list each AI app's callback. Cloudflare accepts `https://<host>/*` per site but no wildcard for every site, so add one entry per app you use, for example `https://claude.ai/*`, `https://chatgpt.com/*`, `https://grok.com/*`, `https://gemini.google.com/*`, `https://www.meta.ai/*`, `https://chat.mistral.ai/*`, `https://www.perplexity.ai/*`, `https://copilot.microsoft.com/*`, `https://vscode.dev/*` and `cursor://anysphere.cursor-mcp/oauth/callback`. When an app fails to connect, the Access logs show the callback it tried.
 
 The Worker keeps its own allow-list because its URL can still be reached without the portal.
 
 ### 5. Connect
 
-In claude.ai: **Settings → Connectors → Add custom connector** with URL `https://mcp.example.com/mcp` (or `https://lr.example.com/mcp` without a portal). In ChatGPT: add a connector with the same URL. Sign in when asked, approve the consent page, sign in with Adobe, and the `lr_*` tools appear.
+Add `https://mcp.example.com/mcp` (or `https://lr.example.com/mcp` without a portal) as a remote MCP server or custom connector in your AI app. In claude.ai that's **Settings → Connectors → Add custom connector**; other apps have an equivalent "add MCP server" or "connector" setting. Sign in when asked, approve the consent page, sign in with Adobe, and the `lr_*` tools appear.
+
+### Local agents
+
+Any agent that supports remote MCP servers with OAuth can use the same URL. It opens a browser for the sign-in and receives the result on `localhost`. For example, in Claude Code:
+
+```bash
+claude mcp add --transport http lightroom https://mcp.example.com/mcp
+```
+
+then run `/mcp` once to sign in. In other agents, add the URL as a streamable HTTP MCP server. An agent without OAuth support can't use the hosted server, because every request needs a signed-in person's Adobe account. Run [lr-mcp](https://github.com/longfin/lr-mcp) locally over stdio instead.
 
 ## Troubleshooting
 
