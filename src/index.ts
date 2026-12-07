@@ -204,7 +204,7 @@ const defaultHandler = {
     if (path === "/") {
       return page(
         "Lightroom MCP",
-        `<p>Add <code>${ORIGIN}/mcp</code> as a custom connector in Claude or ChatGPT, then sign in with your Adobe account.</p>`,
+        `<p>Add <code>${ORIGIN}/mcp</code> as a remote MCP server or connector in any AI app or agent, then sign in with your Adobe account.</p>`,
       );
     }
     return new Response("Not found", { status: 404 });
