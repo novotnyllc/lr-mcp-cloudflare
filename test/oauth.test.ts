@@ -430,7 +430,7 @@ describe("discovery and consent (AE1)", () => {
     const start = await startAuthorize(h, cimdUrl, cursorRedirect);
     expect(start.res.status).toBe(200);
     expectHtmlSecurityHeaders(start.res, {
-      csp: HTML_CSP.replace("https://ims-na1.adobelogin.com;", "https://ims-na1.adobelogin.com cursor:;"),
+      csp: HTML_CSP.replace("form-action 'self';", "form-action 'self' https: cursor:;"),
     });
     const html = start.html;
     expect(html).toContain("verified domain: <strong>app.example</strong>");
@@ -447,6 +447,19 @@ describe("discovery and consent (AE1)", () => {
     expect(html).toContain("does not let this app delete photos, remove photos from albums");
     expect(start.handle).not.toBe("");
     expect(start.res.headers.getSetCookie().length).toBeGreaterThan(0);
+  });
+
+  it("allows https: form-action redirects on the consent page for Adobe IMS and SSO hops", async () => {
+    const h = createHarness();
+    const cimdUrl = `https://chatgpt.com/oauth/${nextId("client")}.json`;
+    const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+    mockUpstream({ cimd: { [cimdUrl]: cimdDocument(cimdUrl, [redirectUri], "ChatGPT") } });
+    const start = await startAuthorize(h, cimdUrl, redirectUri);
+    expect(start.res.status).toBe(200);
+    expectHtmlSecurityHeaders(start.res, {
+      csp: HTML_CSP.replace("form-action 'self';", "form-action 'self' https:;"),
+    });
+    expect(start.html).toContain("verified domain: <strong>chatgpt.com</strong>");
   });
 
   it("warns about loopback redirects", async () => {

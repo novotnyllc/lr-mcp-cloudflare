@@ -8,3 +8,7 @@
 /icon.png
   Access-Control-Allow-Origin: *
   X-Content-Type-Options: nosniff
+
+/favicon.png
+  Access-Control-Allow-Origin: *
+  X-Content-Type-Options: nosniff

@@ -416,10 +416,7 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
     expect(session.consentRes.headers.get("Referrer-Policy")).toBe("no-referrer");
     expect(session.consentRes.headers.get("Cache-Control")).toBe("no-store");
     expect(session.consentRes.headers.get("Content-Security-Policy")).toBe(
-      HTML_CSP.replace(
-        "https://ims-na1.adobelogin.com;",
-        "https://ims-na1.adobelogin.com cursor:;",
-      ),
+      HTML_CSP.replace("form-action 'self';", "form-action 'self' https: cursor:;"),
     );
     expect(session.consentHtml).toContain("verified domain: <strong>cursor.example</strong>");
     expect(session.consentHtml).toContain("Read your entire Lightroom cloud catalog");
