@@ -1,12 +1,92 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Lightroom MCP">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0f3d3e"/>
-      <stop offset="1" stop-color="#0a2526"/>
+    <linearGradient id="bg" x1="24" y1="16" x2="232" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#152741"/>
+      <stop offset="52%" stop-color="#0B1526"/>
+      <stop offset="100%" stop-color="#060B15"/>
     </linearGradient>
+    <radialGradient id="glowCool" cx="74" cy="68" r="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowWarm" cx="192" cy="196" r="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cardRim" x1="24" y1="12" x2="232" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.34"/>
+      <stop offset="45%" stop-color="#7DD3FC" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="bezel" x1="56" y1="46" x2="200" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#334E73"/>
+      <stop offset="50%" stop-color="#15263E"/>
+      <stop offset="100%" stop-color="#0A1322"/>
+    </linearGradient>
+    <linearGradient id="bezelHighlight" x1="68" y1="54" x2="188" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FBBF24" stop-opacity="0.24"/>
+    </linearGradient>
+    <radialGradient id="glassCore" cx="118" cy="116" r="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.92"/>
+      <stop offset="32%" stop-color="#38BDF8" stop-opacity="0.62"/>
+      <stop offset="72%" stop-color="#0C4A6E" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#050B16"/>
+    </radialGradient>
+    <linearGradient id="b0" gradientUnits="userSpaceOnUse" x1="128.0" y1="101.0" x2="200.5" y2="142.9">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="b1" gradientUnits="userSpaceOnUse" x1="151.4" y1="114.5" x2="151.4" y2="198.2">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="b2" gradientUnits="userSpaceOnUse" x1="151.4" y1="141.5" x2="78.9" y2="183.4">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="b3" gradientUnits="userSpaceOnUse" x1="128.0" y1="155.0" x2="55.5" y2="113.1">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="b4" gradientUnits="userSpaceOnUse" x1="104.6" y1="141.5" x2="104.6" y2="57.8">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="b5" gradientUnits="userSpaceOnUse" x1="104.6" y1="114.5" x2="177.1" y2="72.6">
+      <stop offset="0%" stop-color="#5EEAD4"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <clipPath id="lensClip">
+      <circle cx="128" cy="128" r="70"/>
+    </clipPath>
   </defs>
-  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
-  <rect x="44" y="60" width="168" height="136" rx="18" fill="none" stroke="#e8f1ef" stroke-width="12"/>
-  <circle cx="168" cy="100" r="15" fill="#f2b33d"/>
-  <path d="M56 184 L104 124 L136 160 L156 138 L200 184 Z" fill="#7fd1c3"/>
+
+  <!-- Squircle darkroom card -->
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <rect width="256" height="256" rx="58" fill="url(#glowCool)"/>
+  <rect width="256" height="256" rx="58" fill="url(#glowWarm)"/>
+  <rect x="2.5" y="2.5" width="251" height="251" rx="55.5" fill="none" stroke="url(#cardRim)" stroke-width="2"/>
+
+  <!-- Machined optical lens barrel -->
+  <circle cx="128" cy="128" r="88" fill="url(#bezel)" stroke="url(#bezelHighlight)" stroke-width="2.5"/>
+  <circle cx="128" cy="128" r="76" fill="#060B15" stroke="#1E3554" stroke-width="1.5"/>
+
+  <!-- 6-blade aperture diaphragm -->
+  <g clip-path="url(#lensClip)">
+    <circle cx="128" cy="128" r="72" fill="#060B15"/>
+      <path d="M 128.00 101.00 L 200.49 142.85 A 74 74 0 0 0 177.11 72.65 Z" fill="url(#b0)" stroke="#070D19" stroke-width="4.5" stroke-linejoin="round"/>
+      <path d="M 151.38 114.50 L 151.38 198.21 A 74 74 0 0 0 200.49 142.85 Z" fill="url(#b1)" stroke="#070D19" stroke-width="4.5" stroke-linejoin="round"/>
+      <path d="M 151.38 141.50 L 78.89 183.35 A 74 74 0 0 0 151.38 198.21 Z" fill="url(#b2)" stroke="#070D19" stroke-width="4.5" stroke-linejoin="round"/>
+      <path d="M 128.00 155.00 L 55.51 113.15 A 74 74 0 0 0 78.89 183.35 Z" fill="url(#b3)" stroke="#070D19" stroke-width="4.5" stroke-linejoin="round"/>
+      <path d="M 104.62 141.50 L 104.62 57.79 A 74 74 0 0 0 55.51 113.15 Z" fill="url(#b4)" stroke="#070D19" stroke-width="4.5" stroke-linejoin="round"/>
+      <path d="M 104.62 114.50 L 177.11 72.65 A 74 74 0 0 0 104.62 57.79 Z" fill="url(#b5)" stroke="#070D19" stroke-width="4.5" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Crisp inner lens rim & luminous glass center -->
+  <circle cx="128" cy="128" r="70" fill="none" stroke="#070D19" stroke-width="3"/>
+  <circle cx="128" cy="128" r="24" fill="url(#glassCore)" stroke="#070D19" stroke-width="3"/>
+  <circle cx="120" cy="119" r="6.5" fill="#FFFFFF" fill-opacity="0.9"/>
+  <circle cx="136" cy="136" r="3" fill="#FDE68A" fill-opacity="0.75"/>
 </svg>

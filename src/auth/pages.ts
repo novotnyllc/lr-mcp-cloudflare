@@ -1,14 +1,15 @@
 import type { ConsentDescription } from "@cloudflare/workers-oauth-provider";
-import { ADOBE_IMS_ORIGIN } from "../types.ts";
 
 /**
  * Baseline Content-Security-Policy for every HTML response (R5, KTD5).
- * `form-action` allows the consent form to post to ourselves and the subsequent
- * 302 to Adobe IMS (browsers apply `form-action` to redirects after submission).
+ * Non-form pages restrict `form-action` to `'self'`; the consent page appends
+ * `https:` (covering Adobe IMS and its `auth.services.adobe.com` / federated
+ * HTTPS SSO redirects, plus HTTPS client cancel redirects) and any non-HTTPS
+ * client redirect source (e.g. `http://127.0.0.1:...` or `cursor:`).
  */
 export const HTML_CSP =
   "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; " +
-  `form-action 'self' ${ADOBE_IMS_ORIGIN}; frame-ancestors 'none'; base-uri 'none'`;
+  "form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 const ESCAPE_MAP: Record<string, string> = {
   "&": "&amp;",
@@ -35,8 +36,8 @@ export function applyHtmlSecurityHeaders(
   const extra = (opts.extraFormActionSources ?? []).filter(isSafeCspSource);
   const csp = extra.length
     ? HTML_CSP.replace(
-        `form-action 'self' ${ADOBE_IMS_ORIGIN}`,
-        `form-action 'self' ${ADOBE_IMS_ORIGIN} ${[...new Set(extra)].join(" ")}`,
+        "form-action 'self'",
+        `form-action 'self' ${[...new Set(extra)].join(" ")}`,
       )
     : HTML_CSP;
   headers.set("Content-Type", "text/html; charset=utf-8");
@@ -149,8 +150,15 @@ export function renderConsentPage(
     `<button class="primary" type="submit" name="decision" value="approve">Continue to Adobe</button> ` +
     `<button type="submit" name="decision" value="deny">Cancel</button></form>`;
   const redirectSource = cspSourceForRedirect(details.redirectUri);
+  // Browsers enforce `form-action` across every hop of a form submission redirect
+  // chain: POST /authorize -> ims-na1.adobelogin.com -> auth.services.adobe.com
+  // (and any federated HTTPS SSO IdP), as well as Cancel -> client redirect_uri.
+  const extraFormActionSources = ["https:"];
+  if (redirectSource && !redirectSource.startsWith("https://")) {
+    extraFormActionSources.push(redirectSource);
+  }
   return renderPage("Connect Lightroom", body, 200, headers, {
-    extraFormActionSources: redirectSource ? [redirectSource] : [],
+    extraFormActionSources,
   });
 }
 
