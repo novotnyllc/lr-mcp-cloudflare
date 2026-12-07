@@ -224,6 +224,9 @@ export default {
       tokenEndpoint: "/oauth/token",
       clientRegistrationEndpoint: "/oauth/register",
       scopesSupported: ["lightroom"],
+      // Apps whose client id is a URL on their own domain (CIMD) get a verified name on the consent page;
+      // Dynamic Client Registration stays on for apps that don't support it yet.
+      clientIdMetadataDocumentEnabled: true,
       resourceMetadata: { resource: `${env.PUBLIC_ORIGIN}/mcp`, authorization_servers: [env.PUBLIC_ORIGIN] },
       refreshTokenTTL: 60 * 60 * 24 * 30,
     });

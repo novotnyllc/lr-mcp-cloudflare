@@ -26,6 +26,8 @@ export default defineConfig({
       name: "lr-mcp",
       entrypoint,
       compatibilityDate: "2026-12-01",
+      // Required for CIMD: the OAuth library fetches apps' metadata documents, and this keeps those fetches public-only.
+      compatibilityFlags: ["global_fetch_strictly_public"],
       domains: [hostname],
       workersDev: false,
       previewUrls: false,
