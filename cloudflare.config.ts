@@ -1,4 +1,4 @@
-import { bindings, defineConfig, defineContainer, exports, triggers } from "cf/config";
+import { bindings, defineConfig, defineContainer, exports } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 const lrMcp = defineContainer({
@@ -14,9 +14,7 @@ export default defineConfig({
     name: "lr-mcp",
     entrypoint,
     compatibilityDate: "2026-12-01",
-    // lr.novotny.org is a Cloudflare for SaaS custom hostname on oohbubbles.com (DNS stays in Azure).
-    triggers: [triggers.fetch({ pattern: "lr.novotny.org/*", zone: "oohbubbles.com" })],
-    workersDev: false,
+    workersDev: true, // https://lr-mcp.claire-d74.workers.dev
     previewUrls: false,
     observability: { enabled: true },
     exports: {

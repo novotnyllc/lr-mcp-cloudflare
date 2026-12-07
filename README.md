@@ -7,7 +7,7 @@ This repository is only the deployment wrapper. lr-mcp itself is installed uncha
 ## How it works
 
 ```
-claude.ai / ChatGPT ──OAuth──▶ Worker (lr.example.com) ──▶ Container per person: lr-mcp over HTTP
+claude.ai / ChatGPT ──OAuth──▶ Worker (*.workers.dev) ──▶ Container per person: lr-mcp over HTTP
                                  │  ├─ /authorize: consent page, then Adobe sign-in        │
                                  │  ├─ allow-list check (ALLOWED_EMAILS)                   │
                                  │  └─ KV: that person's Adobe tokens ◀── read/refresh ───┘
@@ -23,18 +23,18 @@ claude.ai / ChatGPT ──OAuth──▶ Worker (lr.example.com) ──▶ Conta
 
 - Cloudflare **Workers Paid** plan (US$5/month) for Containers. A `lite` instance runs only while someone uses it, then sleeps.
 - Adobe accepts **25 beta users** per credential until it reviews the integration. Every person must be added as a beta user (setup step 1.4).
-- This instance serves `lr.novotny.org` through **Cloudflare for SaaS** because that domain's DNS is hosted elsewhere (Azure DNS). If your domain's DNS is already on Cloudflare, skip that part and use a normal route or custom domain.
+- It runs on the Worker's free `workers.dev` hostname, so no domain or DNS is needed. To use your own hostname, its zone must be on Cloudflare (see step 3).
 
 ## Set up your own
 
-You need: a Cloudflare account on Workers Paid, a domain, a GitHub account, an Adobe account with Lightroom, Node.js 22.18+, [`cf`](https://developers.cloudflare.com/cf/) (`npm i -g cf`, then `cf auth login`), [uv](https://docs.astral.sh/uv/) and `jq`.
+You need: a Cloudflare account on Workers Paid, a GitHub account, an Adobe account with Lightroom, Node.js 22.18+, [`cf`](https://developers.cloudflare.com/cf/) (`npm i -g cf`, then `cf auth login`), [uv](https://docs.astral.sh/uv/) and `jq`.
 
 ### 1. Adobe credential
 
 Follow [lr-mcp's step 1](https://github.com/longfin/lr-mcp#1-create-an-adobe-credential-human): an **OAuth Web App** credential for **Lightroom Services**, with these changes:
 
-- **Default redirect URI:** `https://lr.example.com/callback` (your hostname).
-- **Redirect URI pattern:** `https://lr\.example\.com/callback`. To keep using lr-mcp locally with the same credential, use one pattern that matches both, for example `https://(localhost:[0-9]+|lr\.example\.com)/callback`.
+- **Default redirect URI:** `https://lr-mcp.<your-subdomain>.workers.dev/callback` (your Worker's hostname).
+- **Redirect URI pattern:** the same URL with dots escaped, for example `https://lr-mcp\.<your-subdomain>\.workers\.dev/callback`.
 - **Beta users:** add the Adobe account email of everyone who will use it.
 
 Download the credential JSON and save it where `scripts/set-secrets.sh` can find it:
@@ -52,16 +52,15 @@ cf kv namespaces create --title lr-mcp-state
 cf kv namespaces create --title lr-mcp-oauth
 ```
 
-Edit [`cloudflare.config.ts`](cloudflare.config.ts): your `accountId`, the two KV ids, and the route (`pattern` and `zone`). Edit `ORIGIN` in [`src/index.ts`](src/index.ts) to your hostname.
+Edit [`cloudflare.config.ts`](cloudflare.config.ts): your `accountId` and the two KV ids. Edit `ORIGIN` in [`src/index.ts`](src/index.ts) to `https://lr-mcp.<your-subdomain>.workers.dev` (your account's workers.dev subdomain is shown in the dashboard under **Workers & Pages**).
 
-### 3. Hostname
+### 3. Hostname (optional)
 
-- **DNS on Cloudflare:** the route in `cloudflare.config.ts` is enough. Also add a proxied DNS record for the hostname (for example `AAAA lr 100::`).
-- **DNS elsewhere (as here):** in a zone you do have on Cloudflare, open **SSL/TLS → Custom Hostnames** and enable Cloudflare for SaaS (the first 100 hostnames are free). Add a proxied fallback origin record (for example `AAAA lr-origin 100::`) and set it as the fallback origin. Add `lr.example.com` as a custom hostname. At your DNS provider, add a `CNAME lr → lr-origin.<your-cloudflare-zone>` plus the TXT records the custom hostname shows. The route's `zone` is your Cloudflare zone.
+The Worker serves `lr-mcp.<your-subdomain>.workers.dev` with no DNS setup. To use your own hostname instead, its zone must be on Cloudflare: add a custom domain to the Worker (`domains: ["lr.example.com"]` in `cloudflare.config.ts`), set `workersDev: false`, and change `ORIGIN` and the Adobe redirect URI to match.
 
 ### 4. Deploy
 
-Deploys run in GitHub Actions, which has Docker to build the container image. Create a Cloudflare API token (**My Profile → API Tokens → Create Token**, template **Edit Cloudflare Workers**, plus **Account → Containers → Edit** and, for the route, **Zone → Workers Routes → Edit** on your zone). Save it as the repository secret `CLOUDFLARE_API_TOKEN`:
+Deploys run in GitHub Actions, which has Docker to build the container image. Create a Cloudflare API token (**My Profile → API Tokens → Create Token**, template **Edit Cloudflare Workers**, plus **Account → Containers → Edit**). Save it as the repository secret `CLOUDFLARE_API_TOKEN`:
 
 ```bash
 gh secret set CLOUDFLARE_API_TOKEN
@@ -77,13 +76,13 @@ Run it again with the full list whenever people are added or removed. Removing s
 
 ### 5. Connect
 
-In claude.ai: **Settings → Connectors → Add custom connector** with URL `https://lr.example.com/mcp`. In ChatGPT: add a connector with the same URL. Approve the consent page, sign in with Adobe, and the `lr_*` tools appear.
+In claude.ai: **Settings → Connectors → Add custom connector** with URL `https://lr-mcp.<your-subdomain>.workers.dev/mcp`. In ChatGPT: add a connector with the same URL. Approve the consent page, sign in with Adobe, and the `lr_*` tools appear.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| Adobe shows an error before the sign-in page | The redirect URI pattern doesn't match `https://<host>/callback` (step 1). Changes can take a few minutes to apply. |
+| Adobe shows an error before the sign-in page | The redirect URI pattern doesn't match `https://<worker host>/callback` (step 1). Changes can take a few minutes to apply. |
 | "Lightroom refused the account" | That Adobe account isn't a beta user on the credential, or has no Lightroom plan. |
 | "Not on the list" | Add the email lr shows to `ALLOWED_EMAILS` with `scripts/set-secrets.sh`. |
 | Tools reply "Not signed in" or "Token refresh failed" | Remove the connector and add it again to sign in with Adobe again. |

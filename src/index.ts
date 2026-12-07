@@ -27,7 +27,7 @@ interface Props {
 // Same scopes lr-mcp asks for when it signs in locally.
 const ADOBE_SCOPES = "AdobeID,openid,lr_partner_apis,lr_partner_rendition_apis,offline_access";
 const IMS = "https://ims-na1.adobelogin.com/ims";
-const ORIGIN = "https://lr.novotny.org";
+const ORIGIN = "https://lr-mcp.claire-d74.workers.dev";
 
 const tokensKey = (containerId: string) => `tokens:${containerId}`;
 
