@@ -21,7 +21,7 @@ jobs:
       LR_HOSTNAME: ${{ vars.LR_HOSTNAME }}
       LR_OAUTH_KV_ID: ${{ vars.LR_OAUTH_KV_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v4
         with:
