@@ -17,6 +17,7 @@ interface Env {
   ADOBE_CLIENT_ID: string;
   ADOBE_CLIENT_SECRET: string;
   ALLOWED_EMAILS: string; // comma-separated; a secret so the public repo holds no addresses
+  PUBLIC_ORIGIN: string; // e.g. https://lr.example.com, from LR_HOSTNAME at deploy time
 }
 
 interface Props {
@@ -27,7 +28,6 @@ interface Props {
 // Same scopes lr-mcp asks for when it signs in locally.
 const ADOBE_SCOPES = "AdobeID,openid,lr_partner_apis,lr_partner_rendition_apis,offline_access";
 const IMS = "https://ims-na1.adobelogin.com/ims";
-const ORIGIN = "https://lr.novotny.org";
 
 const tokensKey = (containerId: string) => `tokens:${containerId}`;
 
@@ -137,7 +137,7 @@ async function authorize(req: Request, env: Env): Promise<Response> {
     client_id: env.ADOBE_CLIENT_ID,
     scope: ADOBE_SCOPES,
     response_type: "code",
-    redirect_uri: `${ORIGIN}/callback`,
+    redirect_uri: `${env.PUBLIC_ORIGIN}/callback`,
     state,
   }).toString();
   headers.set("Location", url.toString());
@@ -204,21 +204,29 @@ const defaultHandler = {
     if (path === "/") {
       return page(
         "Lightroom MCP",
-        `<p>Add <code>${ORIGIN}/mcp</code> as a remote MCP server or connector in any AI app or agent, then sign in with your Adobe account.</p>`,
+        `<p>Add <code>${env.PUBLIC_ORIGIN}/mcp</code> as a remote MCP server or connector in any AI app or agent, then sign in with your Adobe account.</p>`,
       );
     }
     return new Response("Not found", { status: 404 });
   },
 };
 
-export default new OAuthProvider<Env>({
-  apiRoute: "/mcp",
-  apiHandler: mcpHandler as never, // props are typed above; the library types them as unknown
-  defaultHandler,
-  authorizeEndpoint: "/authorize",
-  tokenEndpoint: "/oauth/token",
-  clientRegistrationEndpoint: "/oauth/register",
-  scopesSupported: ["lightroom"],
-  resourceMetadata: { resource: `${ORIGIN}/mcp`, authorization_servers: [ORIGIN] },
-  refreshTokenTTL: 60 * 60 * 24 * 30,
-});
+let provider: OAuthProvider<Env> | undefined;
+
+// Built on the first request because the public origin comes from the deployment's settings, not the code.
+export default {
+  fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    provider ??= new OAuthProvider<Env>({
+      apiRoute: "/mcp",
+      apiHandler: mcpHandler as never, // props are typed above; the library types them as unknown
+      defaultHandler,
+      authorizeEndpoint: "/authorize",
+      tokenEndpoint: "/oauth/token",
+      clientRegistrationEndpoint: "/oauth/register",
+      scopesSupported: ["lightroom"],
+      resourceMetadata: { resource: `${env.PUBLIC_ORIGIN}/mcp`, authorization_servers: [env.PUBLIC_ORIGIN] },
+      refreshTokenTTL: 60 * 60 * 24 * 30,
+    });
+    return provider.fetch(req, env, ctx);
+  },
+} satisfies ExportedHandler<Env>;
