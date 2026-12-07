@@ -52,7 +52,7 @@ def main():
     threading.Thread(target=store.serve_forever, daemon=True).start()
     home = tempfile.mkdtemp()
     env = {**os.environ, "LR_MCP_HOME": home, "LR_STATE_URL": f"http://127.0.0.1:{store.server_port}/tokens",
-           "ADOBE_CLIENT_ID": "test", "ADOBE_CLIENT_SECRET": "test"}
+           "ADOBE_CLIENT_ID": "test", "ADOBE_CLIENT_SECRET": "test", "PUBLIC_ORIGIN": "https://lr.example.com"}
     server = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), "serve.py")], env=env)
     try:
         for _ in range(60):
@@ -73,6 +73,11 @@ def main():
         assert hints.get("lr_delete_project_album", {}).get("destructiveHint") is True, "destructive hint missing"
         assert all(d.startswith("Lightroom (cloud) catalog: ") for d in tools.values()), "tool steering missing"
         assert "Adobe's Creative Cloud" in (init.get("instructions") or ""), "server instructions steering missing"
+        info = init["serverInfo"]
+        assert info.get("title") == "Lightroom MCP" and info.get("version"), f"server identity missing: {info}"
+        assert [i["src"] for i in info.get("icons", [])] == [
+            "https://lr.example.com/icon.svg", "https://lr.example.com/icon.png"], "server icons missing"
+        assert all(t.get("title") and t.get("icons") for t in listed), "tool titles or icons missing"
         with open(os.path.join(home, ".tokens.json"), "w") as f:  # simulate a refresh by lr-mcp
             f.write('{"access_token":"b"}')
         for _ in range(20):

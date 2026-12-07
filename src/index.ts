@@ -37,7 +37,11 @@ export class LrMcp extends Container<Env> {
 
   constructor(ctx: DurableObjectState<{}>, env: Env) {
     super(ctx, env);
-    this.envVars = { ADOBE_CLIENT_ID: env.ADOBE_CLIENT_ID, ADOBE_CLIENT_SECRET: env.ADOBE_CLIENT_SECRET };
+    this.envVars = {
+      ADOBE_CLIENT_ID: env.ADOBE_CLIENT_ID,
+      ADOBE_CLIENT_SECRET: env.ADOBE_CLIENT_SECRET,
+      PUBLIC_ORIGIN: env.PUBLIC_ORIGIN, // for the icon URLs the MCP server advertises
+    };
   }
 
   // serve.py reads this person's Adobe tokens from here at start and writes back every refresh.
@@ -82,8 +86,12 @@ function page(title: string, body: string, status = 200, headers = new Headers()
   headers.set("Content-Type", "text/html; charset=utf-8");
   return new Response(
     `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">` +
-      `<title>${escape(title)}</title><style>body{font:16px system-ui;max-width:32rem;margin:3rem auto;padding:0 1rem}</style>` +
-      `<h1>${escape(title)}</h1>${body}`,
+      // icon.svg, icon.png and favicon.png are static assets from public/
+      `<link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.png" sizes="32x32">` +
+      `<link rel="apple-touch-icon" href="/icon.png">` +
+      `<title>${escape(title)}</title><style>body{font:16px system-ui;max-width:32rem;margin:3rem auto;padding:0 1rem}` +
+      `header{display:flex;align-items:center;gap:.75rem}header img{width:48px;height:48px}</style>` +
+      `<header><img src="/icon.svg" alt=""><h1>${escape(title)}</h1></header>${body}`,
     { status, headers },
   );
 }

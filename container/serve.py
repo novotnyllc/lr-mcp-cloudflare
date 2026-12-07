@@ -6,6 +6,7 @@ file (lr-mcp refreshes and rotates them) is pushed back. The Worker intercepts t
 """
 import os
 import threading
+from importlib.metadata import version
 import time
 import urllib.error
 import urllib.request
@@ -15,9 +16,12 @@ os.environ.setdefault("LR_MCP_HOME", "/state")
 from lr_mcp import client as lr  # noqa: E402  (reads LR_MCP_HOME at import)
 from lr_mcp.server import mcp  # noqa: E402
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
-from mcp.types import ToolAnnotations  # noqa: E402
+from mcp.types import Icon, ToolAnnotations  # noqa: E402
 
 STATE_URL = os.environ.get("LR_STATE_URL", "http://state.internal/tokens")  # override for local tests
+# The deployment's public address (set by the Worker); the Worker serves the icons from it.
+PUBLIC_ORIGIN = os.environ.get("PUBLIC_ORIGIN", "")
+TITLE = "Lightroom MCP"
 # These need the server's own machine: a browser on localhost, or a disk the user can read.
 REMOTE_UNUSABLE = ("lr_login", "lr_download_photos")
 # AI apps choose between connectors from these texts; Adobe's own connector can't read a Lightroom catalog.
@@ -54,12 +58,25 @@ def describe_tools() -> None:
     # shortcut: sets MCPServer internals (_lowlevel_server, _tool_manager); if a new mcp release renames them, this
     # only loses the steering text and hints (the smoke test then fails the deploy), so it is guarded, not pinned.
     try:
-        mcp._lowlevel_server.instructions = f"{mcp.instructions or ''}\n\n{STEERING}".strip()
+        server = mcp._lowlevel_server
+        server.instructions = f"{mcp.instructions or ''}\n\n{STEERING}".strip()
+        server.title = TITLE
+        server.version = version("lr-mcp")  # lr-mcp leaves it empty
+        icons = None
+        if PUBLIC_ORIGIN:
+            server.website_url = PUBLIC_ORIGIN
+            icons = [Icon(src=f"{PUBLIC_ORIGIN}/icon.svg", mime_type="image/svg+xml", sizes=["any"]),
+                     Icon(src=f"{PUBLIC_ORIGIN}/icon.png", mime_type="image/png", sizes=["512x512"])]
+            server.icons = icons
         for tool in mcp._tool_manager.list_tools():
             if not tool.description.startswith(TOOL_PREFIX):
                 tool.description = TOOL_PREFIX + tool.description
             if tool.annotations is None and tool.name in ANNOTATIONS:  # keep any upstream adds itself
                 tool.annotations = ANNOTATIONS[tool.name]
+            if tool.title is None and tool.annotations and tool.annotations.title:
+                tool.title = tool.annotations.title
+            if icons and not tool.icons:
+                tool.icons = icons
     except Exception as e:
         print(f"tool steering skipped: {e}", flush=True)
 
