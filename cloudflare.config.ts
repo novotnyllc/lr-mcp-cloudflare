@@ -25,9 +25,8 @@ export default defineConfig({
       LR_MCP: bindings.durableObject({ worker: "lr-mcp", exportName: "LrMcp" }),
       STATE: bindings.kv({ id: "efae419e9b1b4536a152b40720f782f8" }),
       OAUTH_KV: bindings.kv({ id: "d457ba1e9bd74a4e997f3115f7f5d5cf" }),
-      ADOBE_CLIENT_ID: bindings.secret(),
-      ADOBE_CLIENT_SECRET: bindings.secret(),
-      ALLOWED_EMAILS: bindings.secret(),
+      // ADOBE_CLIENT_ID, ADOBE_CLIENT_SECRET and ALLOWED_EMAILS are secrets set by scripts/set-secrets.sh
+      // after the first deploy; declaring them here would block that deploy until they exist.
     },
   },
   containers: [lrMcp],
