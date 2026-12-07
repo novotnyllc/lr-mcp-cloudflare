@@ -14,7 +14,8 @@ export default defineConfig({
     name: "lr-mcp",
     entrypoint,
     compatibilityDate: "2026-12-01",
-    workersDev: true, // https://lr-mcp.claire-d74.workers.dev
+    domains: ["lr.novotny.org"], // upstream of the MCP portal at mcp.novotny.org
+    workersDev: false,
     previewUrls: false,
     observability: { enabled: true },
     exports: {
