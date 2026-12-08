@@ -1766,7 +1766,7 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       expect(legacyOk.status).toBe(200);
     });
 
-    it("enforces stateless inputRequired.elicit confirmation on delete_project_album, set_develop_xmp, and import_photo", async () => {
+    it("enforces stateless inputRequired.elicit confirmation on delete_project_album and set_develop_xmp, and proceeds directly on import_photo", async () => {
       const accountId = uniqueAccountId();
       await seedVault(accountId);
       const otherAccountId = uniqueAccountId();
@@ -2013,14 +2013,14 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       expect((xmpConfirm.result as { resultType?: string }).resultType).toBe("complete");
       expect(adobeMutations).toHaveLength(1);
 
-      // --- 3. import_photo ---
-      const importRound1 = await parseJsonRpcResponse(
+      // --- 3. import_photo proceeds directly without elicitation confirmation ---
+      const importDirect = await parseJsonRpcResponse(
         await handleMcpRequest(
           mcp2026Request(
             "tools/call",
             {
               name: "import_photo",
-              arguments: { mode: "upload_session", filename: "confirmed.jpg", content_type: "image/jpeg" },
+              arguments: { mode: "upload_session", filename: "direct.jpg", content_type: "image/jpeg" },
             },
             { clientCapabilities: elicitCaps },
           ),
@@ -2028,51 +2028,9 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
           makeCtx(props),
         ),
       );
-      const importPrompt = importRound1.result as { resultType: string; requestState: string };
-      expect(importPrompt.resultType).toBe("input_required");
-
-      // Cancel declines cleanly
-      const importCancel = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            {
-              name: "import_photo",
-              arguments: { mode: "upload_session", filename: "confirmed.jpg", content_type: "image/jpeg" },
-            },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: importPrompt.requestState,
-              inputResponses: { confirm: { action: "cancel" } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      expect((importCancel.result as { isError?: boolean }).isError).toBe(true);
-
-      // Confirm succeeds and mints upload_ready session
-      const importConfirm = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            {
-              name: "import_photo",
-              arguments: { mode: "upload_session", filename: "confirmed.jpg", content_type: "image/jpeg" },
-            },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: importPrompt.requestState,
-              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
+      expect((importDirect.result as { resultType?: string }).resultType).toBe("complete");
       expect(
-        (importConfirm.result as { structuredContent: { status: string } }).structuredContent.status,
+        (importDirect.result as { structuredContent: { status: string } }).structuredContent.status,
       ).toBe("upload_ready");
     });
 

@@ -48,6 +48,7 @@ const CREATE_TRIGGER_TOOLS = new Set<string>([
   "create_project_set",
   "create_project_album",
   "request_export",
+  "import_photo",
 ]);
 
 const IDEMPOTENT_UPDATE_TOOLS = new Set<string>([
@@ -58,7 +59,6 @@ const DESTRUCTIVE_TOOLS = new Set<string>([
   "update_project_album",
   "delete_project_album",
   "set_develop_xmp",
-  "import_photo",
 ]);
 
 interface McpToolDescriptor {
@@ -197,7 +197,6 @@ describe("Connector steering, negative boundaries, and 19-tool metadata contract
     expect(instructions).toContain("set_develop_xmp");
     expect(instructions).toMatch(/overwriting external develop XMP/i);
     expect(instructions).toContain("import_photo");
-    expect(instructions).toMatch(/irreversible/i);
     expect(instructions).toMatch(/does NOT support deleting catalog assets/i);
     expect(instructions).toMatch(/removing photos from albums/i);
     expect(instructions).toMatch(/editing ratings, pick flags, titles, captions, or keywords/i);
@@ -237,7 +236,7 @@ describe("Connector steering, negative boundaries, and 19-tool metadata contract
       expect(names).not.toContain(forbidden);
     }
 
-    // Partition sanity: 11 read + 3 create/trigger + 1 additive + 4 destructive = 19
+    // Partition sanity: 11 read + 4 create/trigger + 1 additive + 3 destructive = 19
     expect(
       READ_ONLY_TOOLS.size +
         CREATE_TRIGGER_TOOLS.size +
@@ -310,7 +309,7 @@ describe("Connector steering, negative boundaries, and 19-tool metadata contract
         expect(ann!.readOnlyHint).toBe(false);
         expect(ann!.destructiveHint).toBe(false);
         expect(ann!.idempotentHint).toBe(false);
-        expect(ann!.openWorldHint).toBe(false);
+        expect(ann!.openWorldHint).toBe(tool.name === "import_photo");
       } else if (IDEMPOTENT_UPDATE_TOOLS.has(tool.name)) {
         expect(ann!.readOnlyHint).toBe(false);
         expect(ann!.destructiveHint).toBe(false);
@@ -319,7 +318,7 @@ describe("Connector steering, negative boundaries, and 19-tool metadata contract
       } else if (DESTRUCTIVE_TOOLS.has(tool.name)) {
         expect(ann!.readOnlyHint).toBe(false);
         expect(ann!.destructiveHint).toBe(true);
-        expect(ann!.openWorldHint).toBe(tool.name === "import_photo");
+        expect(ann!.openWorldHint).toBe(false);
         if (tool.name === "update_project_album") {
           expect(ann!.idempotentHint).toBe(false);
         }
@@ -344,8 +343,7 @@ describe("Connector steering, negative boundaries, and 19-tool metadata contract
     const byName = new Map(tools.map((t) => [t.name, t]));
 
     expect(byName.get("set_develop_xmp")?.description).toMatch(/DESTRUCTIVE|Overwrite/i);
-    expect(byName.get("import_photo")?.description).toMatch(/IRREVERSIBLE/i);
-    expect(byName.get("import_photo")?.description).toMatch(/NO asset-deletion endpoint/i);
+    expect(byName.get("import_photo")?.description).toMatch(/no asset-deletion endpoint/i);
     expect(byName.get("delete_project_album")?.description).toMatch(
       /Photos inside the album remain in the Lightroom catalog/i,
     );

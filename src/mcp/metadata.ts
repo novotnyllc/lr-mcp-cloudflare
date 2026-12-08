@@ -58,7 +58,7 @@ export const SERVER_INSTRUCTIONS = [
     "app-owned project and project_set albums (create_project_set, create_project_album, " +
     "update_project_album, add_photos_to_project_album, delete_project_album); overwriting external " +
     "develop XMP packets on existing photos (set_develop_xmp, destructive); and importing new photos or " +
-    "videos into cloud storage (import_photo, irreversible). " +
+    "videos into cloud storage (import_photo). " +
     "Hard Adobe Partner API v2 limits: this API does NOT support deleting catalog assets, removing photos " +
     "from albums, editing ratings, pick flags, titles, captions, or keywords on existing photos, or modifying " +
     "user-created regular collection or collection_set albums.",
@@ -159,15 +159,22 @@ export const TOOL_ANNOTATIONS: Record<ToolName, ExplicitToolAnnotations> = {
   view_photos: { title: "View Lightroom photos", ...READ_HINTS },
   get_export: { title: "Get Lightroom export status", ...READ_HINTS },
 
-  // Non-destructive create/trigger tools (3)
+  // Non-destructive create/trigger tools (4)
   create_project_set: { title: "Create Lightroom project set", ...CREATE_HINTS },
   create_project_album: { title: "Create Lightroom project album", ...CREATE_HINTS },
   request_export: { title: "Request Lightroom high-res/C2PA export", ...CREATE_HINTS },
+  import_photo: {
+    title: "Import photo to Lightroom catalog",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
 
   // Idempotent additive tool (1)
   add_photos_to_project_album: { title: "Add photos to Lightroom project album", ...UPDATE_HINTS },
 
-  // Destructive / irreversible tools (4)
+  // Destructive tools (3)
   update_project_album: {
     title: "Update Lightroom project album",
     readOnlyHint: false,
@@ -188,13 +195,6 @@ export const TOOL_ANNOTATIONS: Record<ToolName, ExplicitToolAnnotations> = {
     destructiveHint: true,
     idempotentHint: true,
     openWorldHint: false,
-  },
-  import_photo: {
-    title: "Import photo to Lightroom catalog",
-    readOnlyHint: false,
-    destructiveHint: true,
-    idempotentHint: false,
-    openWorldHint: true,
   },
 };
 
