@@ -5,7 +5,6 @@ import {
   SERVER_INFO_META_KEY,
 } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createConfirmationCodec } from "../src/mcp/confirmation.ts";
 import {
   SERVER_DESCRIPTION,
   TOOL_ANNOTATIONS,
@@ -1313,7 +1312,7 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
     });
   });
 
-  describe("MCP 2026-07-28 protocol upgrades (cacheHints, progress SSE, AbortSignal, scopeChallenge, inputRequired)", () => {
+  describe("MCP 2026-07-28 protocol upgrades (cacheHints, progress SSE, AbortSignal, scopeChallenge)", () => {
     it("emits SEP-2549 cacheHints on server/discover and tools/list over 2026-07-28", async () => {
       const accountId = uniqueAccountId();
       const props: Props = {
@@ -1767,19 +1766,12 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       expect(legacyOk.status).toBe(200);
     });
 
-    it("enforces stateless inputRequired.elicit confirmation on delete_project_album and set_develop_xmp, and proceeds directly on import_photo", async () => {
+    it("executes delete_project_album, set_develop_xmp, and import_photo directly without elicitation while honoring in-flight confirmation cancellations", async () => {
       const accountId = uniqueAccountId();
       await seedVault(accountId);
-      const otherAccountId = uniqueAccountId();
-      await seedVault(otherAccountId);
 
       const props: Props = {
         accountId,
-        email: "alice@example.com",
-        grantCreatedAt: Math.floor(Date.now() / 1000),
-      };
-      const otherProps: Props = {
-        accountId: otherAccountId,
         email: "alice@example.com",
         grantCreatedAt: Math.floor(Date.now() / 1000),
       };
@@ -1805,10 +1797,10 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       });
 
       const elicitCaps = { elicitation: { form: {} } };
+      const validXmp = mockDevelopXmp({ exposure: "+0.50" });
 
-      // --- 1. delete_project_album ---
-      // Round 1: prompts without calling Adobe
-      const delRound1 = await parseJsonRpcResponse(
+      // --- 1. delete_project_album proceeds directly without elicitation ---
+      const delDirect = await parseJsonRpcResponse(
         await handleMcpRequest(
           mcp2026Request(
             "tools/call",
@@ -1819,158 +1811,13 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
           makeCtx(props),
         ),
       );
-      const delPrompt = delRound1.result as {
-        resultType: string;
-        requestState: string;
-        inputRequests: { confirm: { method: string; params: { message: string } } };
-      };
-      expect(delPrompt.resultType).toBe("input_required");
-      expect(typeof delPrompt.requestState).toBe("string");
-      expect(delPrompt.inputRequests.confirm.method).toBe("elicitation/create");
-      expect(delPrompt.inputRequests.confirm.params.message).toContain(TEST_IDS.projectAlbumId);
-      expect(adobeMutations).toEqual([]);
-
-      // Round 2: decline cancels cleanly without calling Adobe
-      const delDecline = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: delPrompt.requestState,
-              inputResponses: { confirm: { action: "decline" } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      expect((delDecline.result as { isError?: boolean }).isError).toBe(true);
-      expect(adobeMutations).toEqual([]);
-
-      // Round 2: accept with confirm: false also cancels cleanly without calling Adobe
-      const delFalse = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: delPrompt.requestState,
-              inputResponses: { confirm: { action: "accept", content: { confirm: false } } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      expect((delFalse.result as { isError?: boolean }).isError).toBe(true);
-      expect(adobeMutations).toEqual([]);
-
-      // Tampered requestState rejected at protocol seam (-32602), zero Adobe calls
-      // Flip the FIRST character of the base64url MAC segment (last char carries discarded padding bits).
-      const macDot = delPrompt.requestState.lastIndexOf(".");
-      const firstMacChar = delPrompt.requestState[macDot + 1]!;
-      const tamperedState =
-        delPrompt.requestState.slice(0, macDot + 1) +
-        (firstMacChar === "A" ? "B" : "A") +
-        delPrompt.requestState.slice(macDot + 2);
-      const delTampered = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: tamperedState,
-              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      expect((delTampered.error as { code?: number })?.code).toBe(-32602);
-      expect(adobeMutations).toEqual([]);
-
-      // Cross-account replay rejected (-32602), zero Adobe calls
-      const delWrongAccount = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: delPrompt.requestState,
-              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
-            },
-          ),
-          testEnv,
-          makeCtx(otherProps),
-        ),
-      );
-      expect((delWrongAccount.error as { code?: number })?.code).toBe(-32602);
-      expect(adobeMutations).toEqual([]);
-
-      // Swapped target album_id re-prompts instead of executing!
-      const delSwapped = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            { name: "delete_project_album", arguments: { album_id: TEST_IDS.albumId } },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: delPrompt.requestState,
-              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      expect((delSwapped.result as { resultType?: string }).resultType).toBe("input_required");
-      expect(adobeMutations).toEqual([]);
-
-      // Round 2: matching state + confirm: true executes DELETE!
-      const delConfirm = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: delPrompt.requestState,
-              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      expect((delConfirm.result as { resultType?: string }).resultType).toBe("complete");
+      expect((delDirect.result as { resultType?: string }).resultType).toBe("complete");
       expect(
-        (delConfirm.result as { structuredContent: { deleted: boolean } }).structuredContent.deleted,
+        (delDirect.result as { structuredContent: { deleted: boolean } }).structuredContent.deleted,
       ).toBe(true);
       expect(adobeMutations).toHaveLength(1);
 
-      // Non-elicitation 2026 client & URL-only elicitation client proceed directly
-      adobeMutations.length = 0;
-      const noElicitRes = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
-            { clientCapabilities: { elicitation: { url: {} } } },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      expect((noElicitRes.result as { resultType?: string }).resultType).toBe("complete");
-      expect(adobeMutations).toHaveLength(1);
-
-      // Legacy 2025 client proceeds directly without prompting
+      // Legacy 2025 client also proceeds directly
       adobeMutations.length = 0;
       const legacyDel = await parseJsonRpcResponse(
         await callMcpTool(accountId, "delete_project_album", { album_id: TEST_IDS.projectAlbumId }),
@@ -1980,10 +1827,9 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       ).toBe(true);
       expect(adobeMutations).toHaveLength(1);
 
-      // --- 2. set_develop_xmp ---
+      // --- 2. set_develop_xmp proceeds directly without elicitation ---
       adobeMutations.length = 0;
-      const validXmp = mockDevelopXmp({ exposure: "+0.50" });
-      const xmpRound1 = await parseJsonRpcResponse(
+      const xmpDirect = await parseJsonRpcResponse(
         await handleMcpRequest(
           mcp2026Request(
             "tools/call",
@@ -1994,29 +1840,13 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
           makeCtx(props),
         ),
       );
-      const xmpPrompt = xmpRound1.result as { resultType: string; requestState: string };
-      expect(xmpPrompt.resultType).toBe("input_required");
-      expect(adobeMutations).toEqual([]);
-
-      const xmpConfirm = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            { name: "set_develop_xmp", arguments: { asset_id: TEST_IDS.assetId1, xmp_xml: validXmp } },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: xmpPrompt.requestState,
-              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      expect((xmpConfirm.result as { resultType?: string }).resultType).toBe("complete");
+      expect((xmpDirect.result as { resultType?: string }).resultType).toBe("complete");
+      expect(
+        (xmpDirect.result as { structuredContent: { updated: boolean } }).structuredContent.updated,
+      ).toBe(true);
       expect(adobeMutations).toHaveLength(1);
 
-      // --- 3. import_photo proceeds directly without elicitation confirmation ---
+      // --- 3. import_photo proceeds directly without elicitation ---
       const importDirect = await parseJsonRpcResponse(
         await handleMcpRequest(
           mcp2026Request(
@@ -2036,50 +1866,81 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
         (importDirect.result as { structuredContent: { status: string } }).structuredContent.status,
       ).toBe("upload_ready");
 
-      // In-flight cancellation retries carrying a pre-deploy signed requestState are still honored
-      // for both upload_session and source_url without making any Adobe or source_url fetches.
-      const preDeployCodec = await createConfirmationCodec(
-        testEnv.ADOBE_CLIENT_SECRET,
-        accountId,
-      );
-      const preDeployRequestState = await preDeployCodec.mint(
-        { tool: "import_photo", argsHash: "0".repeat(64) },
-        {} as Parameters<typeof preDeployCodec.mint>[1],
-      );
+      // --- 4. In-flight cancellation retries carrying a pre-deploy requestState still cancel cleanly ---
+      const preDeployRequestState = "pre-deploy-opaque-request-state";
       const fetchesBeforeCancels = outboundFetches.length;
-      for (const importArgs of [
-        { mode: "upload_session", filename: "cancelled.jpg", content_type: "image/jpeg" },
+      const toolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [
+        { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+        { name: "set_develop_xmp", arguments: { asset_id: TEST_IDS.assetId1, xmp_xml: validXmp } },
         {
-          mode: "source_url",
-          source_url: "https://cdn.example.com/cancelled.jpg",
-          filename: "cancelled.jpg",
-          content_type: "image/jpeg",
+          name: "import_photo",
+          arguments: { mode: "upload_session", filename: "cancelled.jpg", content_type: "image/jpeg" },
         },
-      ]) {
-        for (const responsePayload of [
-          { action: "cancel" },
-          { action: "decline" },
-          { action: "accept", content: { confirm: false } },
-        ]) {
-          const cancelledImport = await parseJsonRpcResponse(
+        {
+          name: "import_photo",
+          arguments: {
+            mode: "source_url",
+            source_url: "https://cdn.example.com/cancelled.jpg",
+            filename: "cancelled.jpg",
+            content_type: "image/jpeg",
+          },
+        },
+      ];
+      for (const toolCall of toolCalls) {
+        const cancelRetryOpts: Array<{
+          clientCapabilities: Record<string, unknown>;
+          requestState?: string;
+          inputResponses?: Record<string, unknown>;
+        }> = [
+          {
+            clientCapabilities: {},
+            requestState: preDeployRequestState,
+            inputResponses: { confirm: { action: "cancel" } },
+          },
+          {
+            clientCapabilities: {},
+            requestState: preDeployRequestState,
+            inputResponses: { confirm: { action: "decline" } },
+          },
+          {
+            clientCapabilities: {},
+            requestState: preDeployRequestState,
+            inputResponses: { confirm: { action: "accept", content: { confirm: false } } },
+          },
+          {
+            clientCapabilities: {},
+            requestState: preDeployRequestState,
+            inputResponses: { confirm: { action: "accept", content: { confirm: "yes" } } },
+          },
+          {
+            // Wrapped { method, result } envelope stripped by SDK into droppedInputResponseKeys
+            clientCapabilities: {},
+            requestState: preDeployRequestState,
+            inputResponses: {
+              confirm: { method: "elicitation/create", result: { action: "decline" } },
+            },
+          },
+          {
+            // Non-object confirm value stripped by SDK into droppedInputResponseKeys
+            clientCapabilities: {},
+            requestState: preDeployRequestState,
+            inputResponses: { confirm: null },
+          },
+          {
+            // requestState-only retry with omitted inputResponses fails closed
+            clientCapabilities: {},
+            requestState: preDeployRequestState,
+          },
+        ];
+        for (const retryOpts of cancelRetryOpts) {
+          const cancelled = await parseJsonRpcResponse(
             await handleMcpRequest(
-              mcp2026Request(
-                "tools/call",
-                {
-                  name: "import_photo",
-                  arguments: importArgs,
-                },
-                {
-                  clientCapabilities: elicitCaps,
-                  requestState: preDeployRequestState,
-                  inputResponses: { confirm: responsePayload },
-                },
-              ),
+              mcp2026Request("tools/call", toolCall, retryOpts),
               testEnv,
               makeCtx(props),
             ),
           );
-          const cancelledResult = cancelledImport.result as {
+          const cancelledResult = cancelled.result as {
             isError?: boolean;
             content?: Array<{ type: string; text?: string }>;
           };
@@ -2088,9 +1949,29 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
         }
       }
       expect(outboundFetches.slice(fetchesBeforeCancels)).toEqual([]);
+
+      // --- 5. In-flight acceptance retries ({ confirm: true }) execute cleanly ---
+      adobeMutations.length = 0;
+      const acceptedRetry = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "set_develop_xmp", arguments: { asset_id: TEST_IDS.assetId1, xmp_xml: validXmp } },
+            {
+              clientCapabilities: elicitCaps,
+              requestState: preDeployRequestState,
+              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
+            },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect((acceptedRetry.result as { resultType?: string }).resultType).toBe("complete");
+      expect(adobeMutations).toHaveLength(1);
     });
 
-    it("hardens confirmation retries, legacy era separation, write-scope preflight ordering, and progress 401 escape", async () => {
+    it("hardens legacy era separation, write-scope preflight ordering, and progress 401 escape", async () => {
       const accountId = uniqueAccountId();
       await seedVault(accountId);
       const props: Props = {
@@ -2098,10 +1979,8 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
         email: "alice@example.com",
         grantCreatedAt: Math.floor(Date.now() / 1000),
       };
-      const adobeCalls: string[] = [];
       mockFetch((url, init, req) => {
         const method = (init?.method ?? req.method).toUpperCase();
-        adobeCalls.push(`${method} ${url.pathname}`);
         if (url.pathname === "/v2/catalog") return lrJsonResponse(mockAdobeCatalog());
         if (method === "DELETE" && url.pathname.includes("/albums/")) {
           return new Response(null, { status: 204 });
@@ -2111,57 +1990,7 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
 
       const elicitCaps = { elicitation: { form: {} } };
 
-      // 1. Declined retry that strips elicitation capabilities MUST still cancel (never execute!)
-      const round1 = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
-            { clientCapabilities: elicitCaps },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      const state = (round1.result as { requestState: string }).requestState;
-      const declinedNoCaps = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
-            {
-              clientCapabilities: {},
-              requestState: state,
-              inputResponses: { confirm: { action: "decline" } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      expect((declinedNoCaps.result as { isError?: boolean }).isError).toBe(true);
-      expect(adobeCalls).toEqual([]);
-
-      // 2. Malformed `accept` payload re-elicits instead of reporting user cancellation
-      const malformedAccept = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: state,
-              inputResponses: { confirm: { action: "accept", content: { confirm: "yes" } } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      expect((malformedAccept.result as { resultType?: string }).resultType).toBe("input_required");
-      expect(adobeCalls).toEqual([]);
-
-      // 3. 2025 legacy request carrying reserved clientCapabilities _meta key must NOT trigger inputRequired
+      // 1. 2025 legacy request carrying reserved clientCapabilities _meta key succeeds directly
       const legacyWithMetaRes = await handleMcpRequest(
         mcpRequest(
           {
@@ -2184,7 +2013,7 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       expect((legacyParsed.result as { isError?: boolean }).isError).not.toBe(true);
       expect((legacyParsed.result as { structuredContent?: { deleted: boolean } }).structuredContent?.deleted).toBe(true);
 
-      // 4. Read-only token calling a write tool with a DEAD Adobe vault gets 403 insufficient_scope (not 401!)
+      // 2. Read-only token calling a write tool with a DEAD Adobe vault gets 403 insufficient_scope (not 401!)
       const emptyVaultAccount = uniqueAccountId();
       const emptyProps: Props = {
         accountId: emptyVaultAccount,
@@ -2225,7 +2054,7 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       expect(legacyWriteDenied.status).toBe(403);
       expect(legacyWriteDenied.headers.get("WWW-Authenticate")).toContain('error="insufficient_scope"');
 
-      // 5. get_photos WITH progressToken still escapes as HTTP 401 when first Adobe fetch hits invalid_grant
+      // 3. get_photos WITH progressToken still escapes as HTTP 401 when first Adobe fetch hits invalid_grant
       const expiredAccount = uniqueAccountId();
       await seedVault(expiredAccount, { access_token: "revoked-at-adobe" });
       const expiredProps: Props = {

@@ -1,7 +1,6 @@
 import type {
   Icon,
   Implementation,
-  RequestStateCodec,
   ScopeChallengeHandler,
   ServerContext,
   ToolAnnotations,
@@ -21,7 +20,6 @@ import {
   type Env,
   type Props,
 } from "../types.ts";
-import type { DestructiveConfirmationState } from "./confirmation.ts";
 
 // ---------------------------------------------------------------------------
 // Server Info, Icons & 3-Layer Connector Steering (R13, R14, R15, KTD10)
@@ -227,8 +225,6 @@ export interface ToolContext {
   client: LightroomClient;
   icons: Icon[];
   reauthSentinel: ReauthSentinel;
-  confirmationCodec: RequestStateCodec<DestructiveConfirmationState>;
-  era: "modern" | "legacy";
   grantedScopes?: readonly string[];
 }
 

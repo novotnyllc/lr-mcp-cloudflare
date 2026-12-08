@@ -1325,10 +1325,10 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
   });
 
   // -------------------------------------------------------------------------
-  // 8. End-to-end MCP 2026-07-28 incremental scope step-up & stateless confirmation
+  // 8. End-to-end MCP 2026-07-28 cacheHints, incremental scope step-up & progress SSE
   // -------------------------------------------------------------------------
 
-  it("supports end-to-end 2026-07-28 cacheHints, incremental scope step-up, progress SSE, and two-round confirmation", async () => {
+  it("supports end-to-end 2026-07-28 cacheHints, incremental scope step-up, progress SSE, and direct write execution", async () => {
     const accountId = randomHex32();
     const cimdUrl = `https://modern.example/oauth/${randomHex32().slice(0, 10)}.json`;
     const redirectUri = "https://modern.example/oauth/callback";
@@ -1387,8 +1387,6 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
       extra: {
         clientCapabilities?: Record<string, unknown>;
         progressToken?: string;
-        requestState?: string;
-        inputResponses?: Record<string, unknown>;
       } = {},
     ) => {
       const headers = new Headers({
@@ -1417,8 +1415,6 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
               [CLIENT_CAPABILITIES_META_KEY]: extra.clientCapabilities ?? {},
               ...(extra.progressToken ? { progressToken: extra.progressToken } : {}),
             },
-            ...(extra.requestState ? { requestState: extra.requestState } : {}),
-            ...(extra.inputResponses ? { inputResponses: extra.inputResponses } : {}),
           },
         }),
       });
@@ -1478,7 +1474,7 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
     );
     expect(deleteCalls).toBe(0);
 
-    // 6. Step up to `lightroom:read lightroom:write` and complete two-round confirmation
+    // 6. Step up to `lightroom:read lightroom:write` and execute delete_project_album directly
     const writeSession = await connectWithCimdCursor({
       accountId,
       cimdUrl,
@@ -1488,7 +1484,7 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
     expect(writeSession.scope.split(" ").sort()).toEqual(["lightroom:read", "lightroom:write"]);
 
     const elicitCaps = { elicitation: { form: {} } };
-    const round1 = await parseJsonRpcResponse(
+    const deleted = await parseJsonRpcResponse(
       await post2026(
         writeSession.accessToken,
         "tools/call",
@@ -1496,23 +1492,7 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
         { clientCapabilities: elicitCaps },
       ),
     );
-    const prompt = round1.result as { resultType: string; requestState: string };
-    expect(prompt.resultType).toBe("input_required");
-    expect(deleteCalls).toBe(0);
-
-    const round2 = await parseJsonRpcResponse(
-      await post2026(
-        writeSession.accessToken,
-        "tools/call",
-        { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
-        {
-          clientCapabilities: elicitCaps,
-          requestState: prompt.requestState,
-          inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
-        },
-      ),
-    );
-    expect(round2.result).toMatchObject({
+    expect(deleted.result).toMatchObject({
       resultType: "complete",
       structuredContent: { album_id: TEST_IDS.projectAlbumId, deleted: true },
     });

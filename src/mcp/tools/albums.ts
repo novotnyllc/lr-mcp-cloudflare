@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { checkDestructiveConfirmation } from "../confirmation.ts";
+import { checkOutstandingCancellation } from "../confirmation.ts";
 import {
   AlbumInfoSchema,
   buildToolMeta,
@@ -344,16 +344,8 @@ export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
       runTool(
         ctx.reauthSentinel,
         async () => {
-          const confirmation = await checkDestructiveConfirmation(ctx.confirmationCodec, extra, {
-            tool: "delete_project_album",
-            era: ctx.era,
-            canonicalArgs: { album_id, delete_children: child_albums },
-            message:
-              `Permanently delete Lightroom project album ${album_id}` +
-              `${child_albums ? " and all of its child project albums" : ""}? ` +
-              "Photos inside the album remain in the Lightroom catalog.",
-          });
-          if (!confirmation.proceed) return confirmation.response;
+          const cancelled = checkOutstandingCancellation(extra);
+          if (cancelled) return cancelled;
 
           const client = ctx.client.withSignal(extra.mcpReq.signal);
           const res = await client.deleteProjectAlbum(album_id, { childAlbums: child_albums });

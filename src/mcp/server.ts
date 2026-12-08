@@ -17,7 +17,6 @@ import {
   type Env,
   type Props,
 } from "../types.ts";
-import { createConfirmationCodec } from "./confirmation.ts";
 import {
   buildServerIcons,
   buildServerInfo,
@@ -262,26 +261,17 @@ async function readBoundedMcpBody(
 /**
  * Constructs a fresh per-request `McpServer` registering all 19 Lightroom
  * Partner API v2 tools with full metadata, icons, annotations, cache hints,
- * signed `requestState` verification, and schemas.
+ * and schemas.
  */
-export async function createLightroomMcpServer(
+export function createLightroomMcpServer(
   env: Env,
   props: Props,
   reauthSentinel: ReauthSentinel,
-  era: "modern" | "legacy" = "modern",
   grantedScopes?: readonly string[],
-): Promise<McpServer> {
-  const confirmationCodec = await createConfirmationCodec(
-    env.ADOBE_CLIENT_SECRET,
-    props.accountId,
-  );
-
+): McpServer {
   const server = new McpServer(buildServerInfo(env.PUBLIC_ORIGIN), {
     instructions: SERVER_INSTRUCTIONS,
     cacheHints: SERVER_CACHE_HINTS,
-    requestState: {
-      verify: (state, reqCtx) => confirmationCodec.verify(state, reqCtx),
-    },
     capabilities: {
       tools: {
         listChanged: false,
@@ -302,8 +292,6 @@ export async function createLightroomMcpServer(
     client,
     icons: buildServerIcons(env.PUBLIC_ORIGIN),
     reauthSentinel,
-    confirmationCodec,
-    era,
     grantedScopes,
   };
 
@@ -388,12 +376,11 @@ export async function handleMcpRequest(
   const reauthSentinel: ReauthSentinel = { triggered: false };
   const corsOrigin = req.headers.get("Origin") || "*";
   const handler = createMcpHandler(
-    ({ era }) =>
+    () =>
       createLightroomMcpServer(
         env,
         props,
         reauthSentinel,
-        era,
         ctx.auth?.scope,
       ),
     {
