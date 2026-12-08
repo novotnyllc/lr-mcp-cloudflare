@@ -5,6 +5,10 @@ import {
   SELF,
   waitOnExecutionContext,
 } from "cloudflare:test";
+import {
+  CLIENT_CAPABILITIES_META_KEY,
+  PROTOCOL_VERSION_META_KEY,
+} from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PURGE_CURSOR_KEY } from "../src/auth/oauth.ts";
 import { HTML_CSP } from "../src/auth/pages.ts";
@@ -368,7 +372,7 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
       return new Response(`Unhandled fetch: ${method} ${url.href}`, { status: 404 });
     });
 
-    // Step 1: Unauthenticated POST /mcp -> 401 + WWW-Authenticate (resource_metadata + scope="lightroom")
+    // Step 1: Unauthenticated POST /mcp -> 401 + WWW-Authenticate (resource_metadata + scope="lightroom:read")
     const unauth = await SELF.fetch(`${PUBLIC_ORIGIN}/mcp`, {
       method: "POST",
       headers: {
@@ -383,7 +387,7 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
     expect(wwwAuth).toContain(
       `resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
     );
-    expect(wwwAuth).toContain('scope="lightroom"');
+    expect(wwwAuth).toContain('scope="lightroom:read"');
 
     // Step 2: RFC 9728 Protected Resource Metadata + RFC 8414 Authorization Server Metadata
     const prmRes = await SELF.fetch(`${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp`);
@@ -391,14 +395,14 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
     const prm = (await prmRes.json()) as Record<string, unknown>;
     expect(prm.resource).toBe(`${PUBLIC_ORIGIN}/mcp`);
     expect(prm.resource_name).toBe("Lightroom MCP");
-    expect(prm.scopes_supported).toEqual(["lightroom"]);
+    expect(prm.scopes_supported).toEqual(["lightroom:read"]);
     expect(prm.authorization_servers).toEqual([PUBLIC_ORIGIN]);
 
     const asRes = await SELF.fetch(`${PUBLIC_ORIGIN}/.well-known/oauth-authorization-server`);
     expect(asRes.status).toBe(200);
     const asMeta = (await asRes.json()) as Record<string, unknown>;
     expect(asMeta.client_id_metadata_document_supported).toBe(true);
-    expect(asMeta.scopes_supported).toEqual(["lightroom"]);
+    expect(asMeta.scopes_supported).toEqual(["lightroom:read", "lightroom:write", "lightroom"]);
     expect(asMeta.authorization_endpoint).toBe(`${PUBLIC_ORIGIN}/authorize`);
     expect(asMeta.token_endpoint).toBe(`${PUBLIC_ORIGIN}/oauth/token`);
 
@@ -598,7 +602,7 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
     expect(wwwAuth).toContain(
       `resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
     );
-    expect(wwwAuth).toContain('scope="lightroom"');
+    expect(wwwAuth).toContain('scope="lightroom:read"');
     expect(reauthRes.headers.get("Access-Control-Expose-Headers")).toContain("WWW-Authenticate");
 
     // 2. Client follows up with POST /oauth/token (grant_type=refresh_token) -> 400 invalid_grant + grant revoked
@@ -1318,5 +1322,200 @@ describe("End-to-end workerd Worker integration suite (U7)", () => {
 
     // After a complete sweep, no stale cursor remains in OAUTH_KV
     expect(await testEnv.OAUTH_KV.get(PURGE_CURSOR_KEY)).toBeNull();
+  });
+
+  // -------------------------------------------------------------------------
+  // 8. End-to-end MCP 2026-07-28 incremental scope step-up & stateless confirmation
+  // -------------------------------------------------------------------------
+
+  it("supports end-to-end 2026-07-28 cacheHints, incremental scope step-up, progress SSE, and two-round confirmation", async () => {
+    const accountId = randomHex32();
+    const cimdUrl = `https://modern.example/oauth/${randomHex32().slice(0, 10)}.json`;
+    const redirectUri = "https://modern.example/oauth/callback";
+    let deleteCalls = 0;
+
+    mockFetch((url, init, req) => {
+      const method = (init?.method ?? req.method).toUpperCase();
+      if (url.href === cimdUrl) return cimdDocResponse(cimdUrl, redirectUri, "Modern MCP Client");
+      if (url.origin === ADOBE_IMS_ORIGIN && url.pathname === "/ims/token/v3") {
+        return Response.json(
+          mockImsTokenResponse({
+            access_token: "adobe-modern-token",
+            refresh_token: "adobe-modern-refresh",
+            expires_in: 86400,
+          }),
+        );
+      }
+      if (url.origin === LIGHTROOM_API_ORIGIN) {
+        if (url.pathname === "/v2/account") {
+          return lrJsonResponse(mockAdobeAccount({ id: accountId, email: "alice@example.com" }));
+        }
+        if (url.pathname === "/v2/catalog") return lrJsonResponse(mockAdobeCatalog());
+        if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets` && method === "GET") {
+          return lrJsonResponse(mockAdobePage([mockAdobeAsset({ id: TEST_IDS.assetId1 })]));
+        }
+        if (
+          url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/renditions` &&
+          method === "POST"
+        ) {
+          return new Response(null, { status: 202 });
+        }
+        if (
+          url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/renditions/2560` &&
+          method === "GET"
+        ) {
+          return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+            status: 200,
+            headers: { "Content-Type": "image/jpeg" },
+          });
+        }
+        if (
+          url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/albums/${TEST_IDS.projectAlbumId}` &&
+          method === "DELETE"
+        ) {
+          deleteCalls += 1;
+          return new Response(null, { status: 204 });
+        }
+      }
+      return new Response(`Unhandled: ${method} ${url.href}`, { status: 404 });
+    });
+
+    const post2026 = (
+      token: string,
+      method: string,
+      params: Record<string, unknown> = {},
+      extra: {
+        clientCapabilities?: Record<string, unknown>;
+        progressToken?: string;
+        requestState?: string;
+        inputResponses?: Record<string, unknown>;
+      } = {},
+    ) => {
+      const headers = new Headers({
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Host: HOST,
+        Origin: "https://claude.ai",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": method,
+      });
+      if (method === "tools/call" && typeof params.name === "string") {
+        headers.set("Mcp-Name", params.name);
+      }
+      return SELF.fetch(`${PUBLIC_ORIGIN}/mcp`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          params: {
+            ...params,
+            _meta: {
+              [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+              [CLIENT_CAPABILITIES_META_KEY]: extra.clientCapabilities ?? {},
+              ...(extra.progressToken ? { progressToken: extra.progressToken } : {}),
+            },
+            ...(extra.requestState ? { requestState: extra.requestState } : {}),
+            ...(extra.inputResponses ? { inputResponses: extra.inputResponses } : {}),
+          },
+        }),
+      });
+    };
+
+    // 1. Connect with baseline read-only scope (`lightroom:read`)
+    const readSession = await connectWithCimdCursor({
+      accountId,
+      cimdUrl,
+      redirectUri,
+      scope: "lightroom:read",
+    });
+    expect(readSession.scope).toBe("lightroom:read");
+
+    // 2. server/discover returns cacheHints
+    const discoverRes = await post2026(readSession.accessToken, "server/discover");
+    expect(discoverRes.status).toBe(200);
+    expect(discoverRes.headers.get("content-type")).toContain("application/json");
+    const discoverRpc = await parseJsonRpcResponse(discoverRes);
+    expect(discoverRpc.result).toMatchObject({
+      resultType: "complete",
+      ttlMs: 300_000,
+      cacheScope: "private",
+    });
+
+    // 3. list_photos with progressToken streams notifications/progress over live SSE
+    const progressRes = await post2026(
+      readSession.accessToken,
+      "tools/call",
+      { name: "list_photos", arguments: { limit: 10 } },
+      { progressToken: "e2e-prog" },
+    );
+    expect(progressRes.status).toBe(200);
+    expect(progressRes.headers.get("content-type")).toContain("text/event-stream");
+    const sseText = await progressRes.text();
+    expect(sseText).toContain('"notifications/progress"');
+    expect(sseText).toContain('"e2e-prog"');
+
+    // 4. request_export is allowed under lightroom:read
+    const readExport = await post2026(readSession.accessToken, "tools/call", {
+      name: "request_export",
+      arguments: { asset_id: TEST_IDS.assetId1, kind: "2560" },
+    });
+    expect(readExport.status).toBe(200);
+
+    // 5. Write tool (delete_project_album) triggers 403 insufficient_scope step-up challenge
+    const challenged = await post2026(readSession.accessToken, "tools/call", {
+      name: "delete_project_album",
+      arguments: { album_id: TEST_IDS.projectAlbumId },
+    });
+    expect(challenged.status).toBe(403);
+    const challengeHeader = challenged.headers.get("WWW-Authenticate") ?? "";
+    expect(challengeHeader).toContain('error="insufficient_scope"');
+    expect(challengeHeader).toContain('scope="lightroom:read lightroom:write"');
+    expect(challengeHeader).toContain(
+      `resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
+    );
+    expect(deleteCalls).toBe(0);
+
+    // 6. Step up to `lightroom:read lightroom:write` and complete two-round confirmation
+    const writeSession = await connectWithCimdCursor({
+      accountId,
+      cimdUrl,
+      redirectUri,
+      scope: "lightroom:read lightroom:write",
+    });
+    expect(writeSession.scope.split(" ").sort()).toEqual(["lightroom:read", "lightroom:write"]);
+
+    const elicitCaps = { elicitation: { form: {} } };
+    const round1 = await parseJsonRpcResponse(
+      await post2026(
+        writeSession.accessToken,
+        "tools/call",
+        { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+        { clientCapabilities: elicitCaps },
+      ),
+    );
+    const prompt = round1.result as { resultType: string; requestState: string };
+    expect(prompt.resultType).toBe("input_required");
+    expect(deleteCalls).toBe(0);
+
+    const round2 = await parseJsonRpcResponse(
+      await post2026(
+        writeSession.accessToken,
+        "tools/call",
+        { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+        {
+          clientCapabilities: elicitCaps,
+          requestState: prompt.requestState,
+          inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
+        },
+      ),
+    );
+    expect(round2.result).toMatchObject({
+      resultType: "complete",
+      structuredContent: { album_id: TEST_IDS.projectAlbumId, deleted: true },
+    });
+    expect(deleteCalls).toBe(1);
   });
 });

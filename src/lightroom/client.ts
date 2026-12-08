@@ -130,11 +130,48 @@ class BudgetExceededError extends Error {}
 type RequestOptions = { allow?: number[]; budget?: RequestBudget; probe?: boolean; expectedCatalogId?: string };
 type Raw = Record<string, unknown>;
 
+export interface ProgressUpdate {
+  progress: number;
+  total?: number;
+  message?: string;
+}
+export type ProgressReporter = (update: ProgressUpdate) => void | Promise<void>;
+export type ListAssetsOptions = ListPhotosFilterInput & { onProgress?: ProgressReporter };
+
+type ExportOptions = { onProgress?: ProgressReporter; signal?: AbortSignal };
+type ClientExportInput = Omit<ExportRequestInput, "longSide"> & { longSide?: number | "2048" | "4096" | "fullsize" };
+
+function reportProgress(reporter: ProgressReporter, update: ProgressUpdate): void {
+  try {
+    // A slow progress sink must not consume the export polling deadline.
+    void reporter(update)?.catch(() => {});
+  } catch {
+    // Synchronous reporters can also fail.
+  }
+}
+
+function mergeAbortSignals(...signals: Array<AbortSignal | undefined>): { signal?: AbortSignal; cleanup: () => void } {
+  const sources = [...new Set(signals.filter((signal): signal is AbortSignal => !!signal))];
+  const aborted = sources.find(signal => signal.aborted);
+  if (aborted || sources.length < 2) return { signal: aborted ?? sources[0], cleanup: () => {} };
+
+  const controller = new AbortController();
+  const onAbort = (event: Event) => controller.abort((event.currentTarget as AbortSignal).reason);
+  for (const source of sources) source.addEventListener("abort", onAbort, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      for (const source of sources) source.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
 export interface LightroomClientOptions {
   env: Pick<Env, "ADOBE_CLIENT_ID" | "ADOBE_CLIENT_SECRET">;
   vault: Pick<LrVaultRpc, "getAccessToken" | "checkOrRefreshSession" | "getCachedValue" | "setCachedValue" |
     "invalidateAlbumCaches" | "invalidateCatalog">;
   accountId: string;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
   maxGetAttempts?: number;
@@ -150,11 +187,12 @@ function positiveInteger(value: number, label: string): number {
 }
 
 export class LightroomClient {
+  private readonly defaultSignal?: AbortSignal;
   private readonly env: LightroomClientOptions["env"];
   private readonly vault: LightroomClientOptions["vault"];
   private readonly accountId: string;
   private readonly fetchImpl: typeof fetch;
-  private readonly sleepImpl: (ms: number) => Promise<void>;
+  private readonly sleepImpl?: (ms: number) => Promise<void>;
   private readonly maxGetAttempts: number;
   private readonly maxPolls: number;
   private readonly pollDelayMs: number;
@@ -162,11 +200,12 @@ export class LightroomClient {
   private readonly chunkSize: number;
 
   constructor(opts: LightroomClientOptions) {
+    this.defaultSignal = opts.signal;
     this.env = opts.env;
     this.vault = opts.vault;
     this.accountId = opts.accountId;
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init));
-    this.sleepImpl = opts.sleepImpl ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    this.sleepImpl = opts.sleepImpl;
     this.maxGetAttempts = Math.min(5, positiveInteger(opts.maxGetAttempts ?? 5, "maxGetAttempts"));
     this.maxPolls = Math.min(10, positiveInteger(opts.maxPolls ?? 4, "maxPolls"));
     this.pollDelayMs = Math.min(10_000, Math.max(0, opts.pollDelayMs ?? 1000));
@@ -174,9 +213,63 @@ export class LightroomClient {
     this.chunkSize = Math.min(32 * MIB, positiveInteger(opts.chunkSize ?? 16 * MIB, "chunkSize"));
   }
 
+  withSignal(signal?: AbortSignal): LightroomClient {
+    if (!signal || signal === this.defaultSignal) return this;
+    return new LightroomClient({
+      env: this.env, vault: this.vault, accountId: this.accountId, signal,
+      fetchImpl: this.fetchImpl, sleepImpl: this.sleepImpl, maxGetAttempts: this.maxGetAttempts,
+      maxPolls: this.maxPolls, pollDelayMs: this.pollDelayMs,
+      chunkThreshold: this.chunkThreshold, chunkSize: this.chunkSize,
+    });
+  }
+
+  private withoutSignal(): LightroomClient {
+    if (!this.defaultSignal) return this;
+    return new LightroomClient({
+      env: this.env, vault: this.vault, accountId: this.accountId,
+      fetchImpl: this.fetchImpl, sleepImpl: this.sleepImpl, maxGetAttempts: this.maxGetAttempts,
+      maxPolls: this.maxPolls, pollDelayMs: this.pollDelayMs,
+      chunkThreshold: this.chunkThreshold, chunkSize: this.chunkSize,
+    });
+  }
+
+  private async usingSignal<T>(signal: AbortSignal | undefined, run: (client: LightroomClient) => Promise<T>): Promise<T> {
+    const merged = mergeAbortSignals(this.defaultSignal, signal);
+    try {
+      merged.signal?.throwIfAborted();
+      return await run(this.withSignal(merged.signal));
+    } finally {
+      merged.cleanup();
+    }
+  }
+
+  private async sleep(ms: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        onAbort = () => reject(signal!.reason);
+        signal?.addEventListener("abort", onAbort, { once: true });
+        if (this.sleepImpl) this.sleepImpl(ms).then(resolve, reject);
+        else timer = setTimeout(resolve, ms);
+      });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
   private async send<T = never>(
     input: string | URL, init: RequestInit = {}, opts: RequestOptions = {}, read?: (response: Response) => Promise<T>,
   ) {
+    return this.usingSignal(init.signal ?? undefined, client => client.sendWithSignal(input, init, opts, read));
+  }
+
+  private async sendWithSignal<T>(
+    input: string | URL, init: RequestInit, opts: RequestOptions, read?: (response: Response) => Promise<T>,
+  ) {
+    const signal = this.defaultSignal;
     const url = assertLightroomUrl(new URL(input, API_BASE));
     const method = init.method ?? "GET";
     let token = await this.vault.getAccessToken();
@@ -184,7 +277,7 @@ export class LightroomClient {
     let rediscovered = false;
     let attempts = 0;
     for (;;) {
-      init.signal?.throwIfAborted();
+      signal?.throwIfAborted();
       if (opts.budget) {
         if (opts.budget.remaining <= 0) throw new BudgetExceededError("Album subrequest budget reached");
         opts.budget.remaining--;
@@ -195,13 +288,14 @@ export class LightroomClient {
       const canRetry = method === "GET" && !opts.probe && ++attempts < this.maxGetAttempts;
       let response: Response;
       try {
-        response = await this.fetchImpl(url.href, { ...init, method, headers, redirect: "manual" });
+        response = await this.fetchImpl(url.href, { ...init, method, headers, redirect: "manual", signal });
         // A dropped Adobe connection can arrive after headers, partway through a 500-asset page.
         if (response.ok) return { response, url, body: read ? await read(response) : undefined };
       } catch (err) {
+        signal?.throwIfAborted();
         if (err instanceof LrApiError) throw err;
-        if (canRetry && !init.signal?.aborted) {
-          await this.sleepImpl(retryDelay(null, attempts - 1));
+        if (canRetry) {
+          await this.sleep(retryDelay(null, attempts - 1), signal);
           continue;
         }
         throw new LrApiError("Lightroom did not return a complete response", { status: 0, retryable: true });
@@ -228,6 +322,7 @@ export class LightroomClient {
             raw403 = new TextDecoder("utf-8").decode(bytes);
             if (raw403.trim()) parsed403 = parseLrJson(raw403);
           } catch {
+            signal?.throwIfAborted();
             parsed403 = null;
           }
           if (isExpiredToken403Body(parsed403)) {
@@ -250,12 +345,13 @@ export class LightroomClient {
       if (canRetry && TRANSIENT.has(response.status)) {
         const delay = retryDelay(response.headers.get("Retry-After"), attempts - 1);
         await response.body?.cancel();
-        await this.sleepImpl(delay);
+        await this.sleep(delay, signal);
         continue;
       }
       const scoped = /^\/v2\/catalogs\/([a-fA-F0-9]{32})\//.exec(url.pathname);
       if (response.status === 404 && scoped && !opts.probe) {
         const raw404 = await response.text().catch(() => "");
+        signal?.throwIfAborted();
         let body: { code?: number; subtype?: string; errors?: Raw } | null = null;
         if (raw404.trim()) {
           try { body = parseLrJson(raw404); } catch { /* Adobe also returns empty 404s. */ }
@@ -756,7 +852,11 @@ export class LightroomClient {
     };
   }
 
-  async listPhotos(filter: ListPhotosFilterInput = {}, cursor?: string): Promise<PaginatedResult<AssetSummary>> {
+  listPhotos(options: ListAssetsOptions = {}, cursor?: string): Promise<PaginatedResult<AssetSummary>> {
+    return this.listAssets(options, cursor);
+  }
+
+  async listAssets({ onProgress, ...filter }: ListAssetsOptions = {}, cursor?: string): Promise<PaginatedResult<AssetSummary>> {
     const { cursor: filterCursor, limit = 100, ...criteria } = normalizePhotoFilter(filter);
     positiveInteger(limit, "photo limit");
     if (criteria.albumId !== undefined) assertHexId(criteria.albumId, "albumId");
@@ -829,6 +929,7 @@ export class LightroomClient {
         throw error;
       }
       pagesScanned++;
+      if (onProgress) reportProgress(onProgress, { progress: pagesScanned, message: `Fetched asset page ${pagesScanned}.` });
       const sortOrder = { asc: "captureDateAsc", desc: "captureDateDesc", custom: "customAsc" }[direction];
       const resources = sortAlbumAssets(page.resources, sortOrder);
       let start = 0;
@@ -1023,19 +1124,39 @@ export class LightroomClient {
 
   async probeReady(targetPath: string, signal?: AbortSignal): Promise<"ready" | "pending" | "unentitled"> {
     const url = assertLightroomUrl(new URL(targetPath, LIGHTROOM_API_ORIGIN));
-    const response = await this.request(url, { method: "GET", signal }, { allow: [403, 404], probe: true });
-    await response.body?.cancel();
-    switch (response.status) {
-      case 200: return "ready";
-      case 202:
-      case 404: return "pending";
-      case 403: return "unentitled";
-      default: throw new LrApiError("Unexpected Lightroom readiness status", { status: response.status });
-    }
+    return this.usingSignal(signal, async client => {
+      const response = await client.request(url, { method: "GET" }, { allow: [403, 404], probe: true });
+      await response.body?.cancel();
+      client.defaultSignal?.throwIfAborted();
+      switch (response.status) {
+        case 200: return "ready";
+        case 202:
+        case 404: return "pending";
+        case 403: return "unentitled";
+        default: throw new LrApiError("Unexpected Lightroom readiness status", { status: response.status });
+      }
+    });
   }
 
-  async requestExport(
-    input: Omit<ExportRequestInput, "longSide"> & { longSide?: number | "2048" | "4096" | "fullsize" },
+  async requestExport(...args:
+    | [input: ClientExportInput, opts?: ExportOptions]
+    | [assetId: string, kind: ExportRequestInput["kind"], opts?: ExportOptions]
+  ) {
+    const [input, opts] = typeof args[1] === "string"
+      ? [{ assetId: args[0], kind: args[1] }, args[2]] as const
+      : [args[0], args[1]] as const;
+    return this.usingSignal(opts?.signal, async client => {
+      const result = await client.startExport(input, opts?.onProgress);
+      if (opts?.onProgress) {
+        const finalStep = this.maxPolls + 1;
+        reportProgress(opts.onProgress, { progress: finalStep, total: finalStep, message: result.message });
+      }
+      return result;
+    });
+  }
+
+  private async startExport(
+    input: ClientExportInput, onProgress?: ProgressReporter,
   ): Promise<ExportStatusResult & { catalogId: string } & (
     | { status: "ready" | "pending"; targetPath: string }
     | { status: "unentitled" | "unsupported"; targetPath: string | null }
@@ -1088,7 +1209,7 @@ export class LightroomClient {
     if (renditionPath) await response.body?.cancel();
     const targetPath = renditionPath ?? await this.generatedExportPath(response, url, catalogId);
 
-    const status = await this.pollExport(targetPath);
+    const status = await this.pollExport(targetPath, onProgress);
     const messages = {
       ready: "The Lightroom export is ready.",
       pending: "Adobe is still preparing the export.",
@@ -1133,23 +1254,48 @@ export class LightroomClient {
     return prefix + assertExportId(id);
   }
 
-  private async pollExport(targetPath: string): Promise<"ready" | "pending" | "unentitled"> {
+  private async pollExport(targetPath: string, onProgress?: ProgressReporter): Promise<"ready" | "pending" | "unentitled"> {
+    const callerSignal = this.defaultSignal;
+    callerSignal?.throwIfAborted();
     const controller = new AbortController();
+    const { signal, cleanup } = mergeAbortSignals(callerSignal, controller.signal);
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let onCallerAbort: (() => void) | undefined;
     const timeout = new Promise<"pending">((resolve) => {
       timer = setTimeout(() => {
         resolve("pending");
         controller.abort();
       }, 10_000);
     });
+    const callerAborted = callerSignal
+      ? new Promise<never>((_, reject) => {
+          onCallerAbort = () => {
+            controller.abort();
+            reject(callerSignal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+          };
+          if (callerSignal.aborted) {
+            onCallerAbort();
+            return;
+          }
+          callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+        })
+      : null;
+    const totalSteps = this.maxPolls + 1;
     const poll = async () => {
-      for (let attempt = 0; attempt < this.maxPolls && !controller.signal.aborted; attempt++) {
-        if (attempt > 0 && this.pollDelayMs > 0) await this.sleepImpl(this.pollDelayMs);
-        if (controller.signal.aborted) break;
+      const client = this.withSignal(signal);
+      for (let attempt = 0; attempt < this.maxPolls; attempt++) {
+        if (attempt > 0 && this.pollDelayMs > 0) await this.sleep(this.pollDelayMs, signal);
+        signal?.throwIfAborted();
+        if (onProgress) {
+          reportProgress(onProgress, {
+            progress: attempt + 1, total: totalSteps, message: `Checking export readiness (attempt ${attempt + 1}).`,
+          });
+        }
         try {
-          const status = await this.probeReady(targetPath, controller.signal);
+          const status = await client.probeReady(targetPath);
           if (status !== "pending") return status;
         } catch (error) {
+          signal?.throwIfAborted();
           // Adobe already accepted the export (202) and issued a targetPath; do not
           // lose the signed export_handle on transient readiness probe errors.
           if (
@@ -1164,9 +1310,11 @@ export class LightroomClient {
       return "pending" as const;
     };
     try {
-      return await Promise.race([poll(), timeout]);
+      return await Promise.race(callerAborted ? [poll(), timeout, callerAborted] : [poll(), timeout]);
     } finally {
       if (timer !== null) clearTimeout(timer);
+      if (callerSignal && onCallerAbort) callerSignal.removeEventListener("abort", onCallerAbort);
+      cleanup();
     }
   }
 
@@ -1264,19 +1412,26 @@ export class LightroomClient {
       };
     }
 
+    // Check caller cancellation one final time before crossing the irreversible
+    // asset-creation boundary, then detach metadata creation, master upload, and
+    // optional album linking from caller HTTP disconnects so an in-flight abort
+    // cannot orphan an incomplete asset in the catalog.
+    this.defaultSignal?.throwIfAborted();
+    const committedClient = this.withoutSignal();
+
     const assetId = crypto.randomUUID().replaceAll("-", "");
-    const created = await this.createAssetMetadata(assetId, {
+    const created = await committedClient.createAssetMetadata(assetId, {
       filename: input.filename, captureDate: input.captureDate, sha256, contentType, subtype,
     });
     if (created.duplicate) {
-      const existing = await this.findDuplicateBySha256(sha256);
+      const existing = await committedClient.findDuplicateBySha256(sha256);
       return {
         status: "duplicate", existingAssetId: existing?.id, sha256,
         message: "Lightroom detected a duplicate while creating the asset.",
       };
     }
 
-    const { id: catalogId } = await this.getCatalog();
+    const { id: catalogId } = await committedClient.getCatalog();
     const masterPath = `/v2/catalogs/${catalogId}/assets/${assetId}/master`;
     const ranged = size > this.chunkThreshold;
     const partSize = ranged ? this.chunkSize : this.chunkThreshold;
@@ -1288,7 +1443,7 @@ export class LightroomClient {
         const headers = new Headers({ "Content-Type": contentType, "Content-Length": String(body.byteLength) });
         if (ranged) headers.set("Content-Range", `bytes ${offset}-${end - 1}/${size}`);
         try {
-          const response = await this.request(masterPath, { method: "PUT", headers, body });
+          const response = await committedClient.request(masterPath, { method: "PUT", headers, body });
           await response.body?.cancel();
         } catch (error) {
           if (!(error instanceof LrApiError)) throw error;
@@ -1304,7 +1459,7 @@ export class LightroomClient {
 
     let message = "Asset imported into Lightroom.";
     if (input.albumId) {
-      const result = await this.addAssetsToProjectAlbum(input.albumId, [assetId]);
+      const result = await committedClient.addAssetsToProjectAlbum(input.albumId, [assetId]);
       if (result.failed.length) message += " Lightroom could not add it to the requested album.";
     }
     return { status: "imported", assetId, bytesUploaded: size, sha256, message };
@@ -1329,7 +1484,8 @@ export class LightroomClient {
       ) {
         return { message: "The source and every redirect must use a public HTTPS host." };
       }
-      const response = await this.fetchImpl(url.href, { method: "GET", redirect: "manual" });
+      this.defaultSignal?.throwIfAborted();
+      const response = await this.fetchImpl(url.href, { method: "GET", redirect: "manual", signal: this.defaultSignal });
       if (![301, 302, 303, 307, 308].includes(response.status)) return response;
       const location = response.headers.get("Location");
       await response.body?.cancel();
@@ -1359,6 +1515,7 @@ export class LightroomClient {
     try {
       response = await this.fetchImportSource(sourceUrl, publicOrigin);
     } catch {
+      this.defaultSignal?.throwIfAborted();
       return { message: "The public HTTPS source could not be downloaded." };
     }
     if (!(response instanceof Response)) return response;
@@ -1436,6 +1593,7 @@ export class LightroomClient {
       const sha256 = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
       return { chunks, size, sha256, contentType, subtype };
     } catch {
+      this.defaultSignal?.throwIfAborted();
       return { message: "The source download ended before Lightroom could verify the file." };
     } finally {
       void reader.cancel().catch(() => undefined);

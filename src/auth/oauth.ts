@@ -29,7 +29,25 @@ export const ADOBE_IMS_AUTHORIZE_URL = `${ADOBE_IMS_ORIGIN}/ims/authorize/v2`;
 export const ADOBE_IMS_TOKEN_URL = `${ADOBE_IMS_ORIGIN}/ims/token/v3`;
 export const LIGHTROOM_ACCOUNT_URL = `${LIGHTROOM_API_ORIGIN}/v2/account`;
 
+/** Read-only catalog access: the minimal baseline scope (MCP incremental authorization). */
+export const OAUTH_SCOPE_READ = "lightroom:read";
+/** Write access (project albums, develop XMP, imports); implies read. Requested via step-up. */
+export const OAUTH_SCOPE_WRITE = "lightroom:write";
+/** Legacy full-access (read + write) alias. Kept for grants and clients that predate scope split. */
 export const OAUTH_SCOPE = "lightroom";
+export const SUPPORTED_OAUTH_SCOPES = [OAUTH_SCOPE_READ, OAUTH_SCOPE_WRITE, OAUTH_SCOPE] as const;
+const SUPPORTED_SCOPE_SET: ReadonlySet<string> = new Set(SUPPORTED_OAUTH_SCOPES);
+
+/** True when `scopes` grants catalog read access (`lightroom:read`, `lightroom:write` or legacy `lightroom`). */
+export function hasReadScope(scopes: readonly string[]): boolean {
+  return scopes.some((s) => s === OAUTH_SCOPE_READ || s === OAUTH_SCOPE_WRITE || s === OAUTH_SCOPE);
+}
+
+/** True when `scopes` grants write access (`lightroom:write` or legacy `lightroom`). */
+export function hasWriteScope(scopes: readonly string[]): boolean {
+  return scopes.some((s) => s === OAUTH_SCOPE_WRITE || s === OAUTH_SCOPE);
+}
+
 export const DAY_SECONDS = 86_400;
 /** Sliding inactivity window for MCP refresh tokens (R3). */
 export const SESSION_IDLE_TTL_SECONDS = 30 * DAY_SECONDS;
@@ -121,19 +139,27 @@ function authFlowErrorResponse(err: unknown, where: string, headers?: Headers): 
 }
 
 function assertSupportedScopes(request: AuthRequest): void {
-  const unsupported = request.scope.filter((scope) => scope !== OAUTH_SCOPE);
+  const unsupported = request.scope.filter((scope) => !SUPPORTED_SCOPE_SET.has(scope));
   if (unsupported.length > 0) {
     throw new AuthorizationError("invalid_scope", {
-      description: `Unsupported scope requested. Only '${OAUTH_SCOPE}' is supported.`,
+      description: `Unsupported scope requested. Supported scopes: ${SUPPORTED_OAUTH_SCOPES.map((s) => `'${s}'`).join(", ")}.`,
       redirectUri: request.redirectUri,
       state: request.state,
+      ...(request.issuer ? { issuer: request.issuer } : {}),
     });
   }
 }
 
 function withDefaultScope(request: AuthRequest): AuthRequest {
   assertSupportedScopes(request);
-  return request.scope.length > 0 ? request : { ...request, scope: [OAUTH_SCOPE] };
+  if (request.scope.length === 0) return { ...request, scope: [OAUTH_SCOPE_READ] };
+  const deduped = [...new Set(request.scope)];
+  // Materialize implied read access in write grants so OAuth refresh downscoping
+  // to `lightroom:read` succeeds against the provider's literal scope intersection.
+  if (deduped.includes(OAUTH_SCOPE_WRITE) && !deduped.includes(OAUTH_SCOPE_READ)) {
+    return { ...request, scope: [OAUTH_SCOPE_READ, ...deduped] };
+  }
+  return { ...request, scope: deduped };
 }
 
 // ---------------------------------------------------------------------------
@@ -509,8 +535,11 @@ export function createOAuthProviderOptions(
     authorizeEndpoint: "/authorize",
     tokenEndpoint: "/oauth/token",
     clientRegistrationEndpoint: "/oauth/register",
-    scopesSupported: [OAUTH_SCOPE],
-    requiredScopes: [OAUTH_SCOPE],
+    scopesSupported: [OAUTH_SCOPE_READ, OAUTH_SCOPE_WRITE, OAUTH_SCOPE],
+    // Minimal baseline (MCP incremental authorization): PRM and the initial 401
+    // `WWW-Authenticate` advertise `lightroom:read`; write tools step up to
+    // `lightroom:write` via `insufficient_scope`.
+    requiredScopes: [OAUTH_SCOPE_READ],
     // Apps whose client id is an https URL on their own domain (CIMD) get a verified
     // domain on the consent page; DCR stays on for apps that don't support CIMD yet.
     clientIdMetadataDocumentEnabled: true,

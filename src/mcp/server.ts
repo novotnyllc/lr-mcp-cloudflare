@@ -1,21 +1,28 @@
 import type { OAuthResourceAuth } from "@cloudflare/workers-oauth-provider";
 import {
   hostHeaderValidationResponse,
+  isLegacyRequest,
   McpServer,
 } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { isEmailAllowed } from "../auth/allowlist.ts";
-import { OAUTH_SCOPE } from "../auth/oauth.ts";
+import {
+  hasReadScope,
+  hasWriteScope,
+  OAUTH_SCOPE_READ,
+} from "../auth/oauth.ts";
 import { LightroomClient } from "../lightroom/client.ts";
 import {
   isAdobeReauthRequiredError,
   type Env,
   type Props,
 } from "../types.ts";
+import { createConfirmationCodec } from "./confirmation.ts";
 import {
   buildServerIcons,
   buildServerInfo,
   SERVER_INSTRUCTIONS,
+  WRITE_TOOL_NAMES,
   type ReauthSentinel,
   type ToolContext,
 } from "./metadata.ts";
@@ -28,6 +35,12 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 /** Hard 4 MiB ceiling on MCP JSON-RPC POST request bodies (matches MCP SDK limit). */
 export const MAX_MCP_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
+
+/** SEP-2549 cache hints for static per-user discovery and tool metadata. */
+export const SERVER_CACHE_HINTS = {
+  "server/discover": { ttlMs: 300_000, cacheScope: "private" },
+  "tools/list": { ttlMs: 300_000, cacheScope: "private" },
+} as const;
 
 /**
  * Validates browser `Origin` headers before delegating to `createMcpHandler` (KTD1, AE1).
@@ -94,7 +107,7 @@ export function buildReauthRequiredResponse(env: Env, req: Request): Response {
   const origin = env.PUBLIC_ORIGIN.replace(/\/+$/, "");
   const wwwAuthenticate =
     `Bearer realm="OAuth", error="invalid_token", ` +
-    `resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", scope="lightroom"`;
+    `resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", scope="${OAUTH_SCOPE_READ}"`;
   const headers = new Headers({
     "Content-Type": "application/json",
     "Cache-Control": "no-store",
@@ -102,6 +115,9 @@ export function buildReauthRequiredResponse(env: Env, req: Request): Response {
     "Access-Control-Expose-Headers": "WWW-Authenticate",
     "Access-Control-Allow-Origin": req.headers.get("Origin") || "*",
   });
+  if (req.headers.has("Origin")) {
+    headers.set("Vary", "Origin");
+  }
   return new Response(
     JSON.stringify({
       error: "invalid_token",
@@ -133,21 +149,25 @@ function payloadTooLargeResponse(): Response {
 
 function insufficientScopeResponse(env: Env, req: Request): Response {
   const origin = env.PUBLIC_ORIGIN.replace(/\/+$/, "");
+  const headers = new Headers({
+    "Cache-Control": "no-store",
+    "WWW-Authenticate":
+      `Bearer error="insufficient_scope", scope="${OAUTH_SCOPE_READ}", ` +
+      `resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+    "Access-Control-Expose-Headers": "WWW-Authenticate",
+    "Access-Control-Allow-Origin": req.headers.get("Origin") || "*",
+  });
+  if (req.headers.has("Origin")) {
+    headers.set("Vary", "Origin");
+  }
   return Response.json(
     {
       error: "insufficient_scope",
-      error_description: `Token is missing required '${OAUTH_SCOPE}' scope.`,
+      error_description: `Token is missing required '${OAUTH_SCOPE_READ}' scope.`,
     },
     {
       status: 403,
-      headers: {
-        "Cache-Control": "no-store",
-        "WWW-Authenticate":
-          `Bearer error="insufficient_scope", scope="${OAUTH_SCOPE}", ` +
-          `resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
-        "Access-Control-Expose-Headers": "WWW-Authenticate",
-        "Access-Control-Allow-Origin": req.headers.get("Origin") || "*",
-      },
+      headers,
     },
   );
 }
@@ -162,6 +182,18 @@ function hasToolsCallMethod(parsed: unknown): boolean {
   );
 }
 
+function hasWriteToolCall(parsed: unknown): boolean {
+  const messages = Array.isArray(parsed) ? parsed : [parsed];
+  return messages.some((msg) => {
+    if (typeof msg !== "object" || msg === null) return false;
+    const record = msg as { method?: unknown; params?: unknown };
+    if (record.method !== "tools/call") return false;
+    if (typeof record.params !== "object" || record.params === null) return false;
+    const toolName = (record.params as { name?: unknown }).name;
+    return typeof toolName === "string" && WRITE_TOOL_NAMES.has(toolName);
+  });
+}
+
 /**
  * Reads a POST request body once under a hard byte ceiling (checking both
  * `Content-Length` and the stream) so oversized requests get `413` before
@@ -169,7 +201,10 @@ function hasToolsCallMethod(parsed: unknown): boolean {
  */
 async function readBoundedMcpBody(
   req: Request,
-): Promise<{ ok: true; bytes: Uint8Array<ArrayBuffer>; isToolsCall: boolean } | { ok: false; response: Response }> {
+): Promise<
+  | { ok: true; bytes: Uint8Array<ArrayBuffer>; isToolsCall: boolean; parsedBody?: unknown }
+  | { ok: false; response: Response }
+> {
   const rawLength = req.headers.get("Content-Length");
   if (rawLength !== null && /^\d+$/.test(rawLength.trim())) {
     const declared = Number(rawLength.trim());
@@ -208,30 +243,45 @@ async function readBoundedMcpBody(
     offset += chunk.byteLength;
   }
 
+  let parsedBody: unknown = undefined;
   let isToolsCall = false;
   try {
     const text = new TextDecoder("utf-8").decode(bytes);
     if (text.trim()) {
-      isToolsCall = hasToolsCallMethod(JSON.parse(text));
+      parsedBody = JSON.parse(text);
+      isToolsCall = hasToolsCallMethod(parsedBody);
     }
   } catch {
+    parsedBody = undefined;
     isToolsCall = false;
   }
 
-  return { ok: true, bytes, isToolsCall };
+  return { ok: true, bytes, isToolsCall, parsedBody };
 }
 
 /**
  * Constructs a fresh per-request `McpServer` registering all 19 Lightroom
- * Partner API v2 tools with full metadata, icons, annotations, and schemas.
+ * Partner API v2 tools with full metadata, icons, annotations, cache hints,
+ * signed `requestState` verification, and schemas.
  */
-export function createLightroomMcpServer(
+export async function createLightroomMcpServer(
   env: Env,
   props: Props,
   reauthSentinel: ReauthSentinel,
-): McpServer {
+  era: "modern" | "legacy" = "modern",
+  grantedScopes?: readonly string[],
+): Promise<McpServer> {
+  const confirmationCodec = await createConfirmationCodec(
+    env.ADOBE_CLIENT_SECRET,
+    props.accountId,
+  );
+
   const server = new McpServer(buildServerInfo(env.PUBLIC_ORIGIN), {
     instructions: SERVER_INSTRUCTIONS,
+    cacheHints: SERVER_CACHE_HINTS,
+    requestState: {
+      verify: (state, reqCtx) => confirmationCodec.verify(state, reqCtx),
+    },
     capabilities: {
       tools: {
         listChanged: false,
@@ -252,6 +302,9 @@ export function createLightroomMcpServer(
     client,
     icons: buildServerIcons(env.PUBLIC_ORIGIN),
     reauthSentinel,
+    confirmationCodec,
+    era,
+    grantedScopes,
   };
 
   registerReadTools(server, toolCtx);
@@ -278,7 +331,7 @@ export async function handleMcpRequest(
   const hostRejection = hostHeaderValidationResponse(req, [allowedHostname]);
   if (hostRejection) return hostRejection;
 
-  if (ctx.auth && !ctx.auth.scope.includes(OAUTH_SCOPE)) {
+  if (ctx.auth && !hasReadScope(ctx.auth.scope)) {
     return insufficientScopeResponse(env, req);
   }
 
@@ -292,20 +345,34 @@ export async function handleMcpRequest(
 
   let forwardReq = req;
   let isToolsCall = false;
+  let parsedBody: unknown = undefined;
   if (req.method === "POST") {
     const bounded = await readBoundedMcpBody(req);
     if (!bounded.ok) return bounded.response;
     isToolsCall = bounded.isToolsCall;
+    parsedBody = bounded.parsedBody;
     forwardReq = new Request(req.url, {
       method: req.method,
       headers: req.headers,
       body: bounded.bytes,
+      signal: req.signal,
     });
   }
 
+  const legacyRequest =
+    req.method === "POST" && (await isLegacyRequest(forwardReq, parsedBody));
+
+  // Skip Adobe preflight when a read-only token invokes a write tool so the
+  // authoritative 403 insufficient_scope challenge is returned first instead of
+  // masking it behind a read-scope 401 reauth challenge.
+  const needsWriteScopeChallenge =
+    ctx.auth !== undefined &&
+    !hasWriteScope(ctx.auth.scope) &&
+    hasWriteToolCall(parsedBody);
+
   // Preflight Adobe token status before delegating `tools/call` so dead/expired
   // Adobe sessions deterministically escape with HTTP 401 before response streaming.
-  if (isToolsCall) {
+  if (isToolsCall && !needsWriteScopeChallenge) {
     try {
       const vault = env.LR_VAULT.get(env.LR_VAULT.idFromName(props.accountId));
       await vault.getAccessToken();
@@ -321,10 +388,16 @@ export async function handleMcpRequest(
   const reauthSentinel: ReauthSentinel = { triggered: false };
   const corsOrigin = req.headers.get("Origin") || "*";
   const handler = createMcpHandler(
-    () => createLightroomMcpServer(env, props, reauthSentinel),
+    ({ era }) =>
+      createLightroomMcpServer(
+        env,
+        props,
+        reauthSentinel,
+        era,
+        ctx.auth?.scope,
+      ),
     {
       route: "/mcp",
-      responseMode: "json",
       legacy: "stateless",
       allowedHostnames: [allowedHostname],
       allowedOriginHostnames: "*",
@@ -338,11 +411,12 @@ export async function handleMcpRequest(
 
   let response = await handler(forwardReq, env, ctx);
 
-  // On legacy 2025-era POST `tools/call` exchanges, the Agents compatibility transport
+  // On legacy 2025-era POST `tools/call` exchanges ONLY, the Agents compatibility transport
   // may open a single-message SSE stream before the tool handler settles. Drain ONLY
-  // finite `tools/call` SSE bodies (never long-lived `subscriptions/listen` streams)
-  // so a mid-tool reactive 401 -> invalid_grant still escapes deterministically as HTTP 401.
+  // legacy finite `tools/call` SSE bodies so a mid-tool reactive 401 -> invalid_grant
+  // escapes deterministically as HTTP 401 without buffering live 2026-07-28 progress streams.
   if (
+    legacyRequest &&
     req.method === "POST" &&
     isToolsCall &&
     response.headers.get("content-type")?.includes("text/event-stream")

@@ -1,7 +1,19 @@
-import type { Icon, Implementation, ToolAnnotations } from "@modelcontextprotocol/server";
+import type {
+  Icon,
+  Implementation,
+  RequestStateCodec,
+  ScopeChallengeHandler,
+  ServerContext,
+  ToolAnnotations,
+} from "@modelcontextprotocol/server";
 import { z } from "zod";
 import pkg from "../../package.json" with { type: "json" };
-import type { LightroomClient } from "../lightroom/client.ts";
+import {
+  hasWriteScope,
+  OAUTH_SCOPE_READ,
+  OAUTH_SCOPE_WRITE,
+} from "../auth/oauth.ts";
+import type { LightroomClient, ProgressReporter } from "../lightroom/client.ts";
 import {
   isAdobeReauthRequiredError,
   LrApiError,
@@ -9,6 +21,7 @@ import {
   type Env,
   type Props,
 } from "../types.ts";
+import type { DestructiveConfirmationState } from "./confirmation.ts";
 
 // ---------------------------------------------------------------------------
 // Server Info, Icons & 3-Layer Connector Steering (R13, R14, R15, KTD10)
@@ -214,6 +227,79 @@ export interface ToolContext {
   client: LightroomClient;
   icons: Icon[];
   reauthSentinel: ReauthSentinel;
+  confirmationCodec: RequestStateCodec<DestructiveConfirmationState>;
+  era: "modern" | "legacy";
+  grantedScopes?: readonly string[];
+}
+
+export const WRITE_TOOL_NAMES: ReadonlySet<string> = new Set<ToolName>([
+  "create_project_set",
+  "create_project_album",
+  "update_project_album",
+  "add_photos_to_project_album",
+  "delete_project_album",
+  "set_develop_xmp",
+  "import_photo",
+]);
+
+/**
+ * Builds an incremental OAuth scope step-up handler for catalog-mutating tools.
+ * Checks SDK-provided `authInfo.scopes` first and falls back to verified
+ * `grantedScopes` carried from `ctx.auth.scope` so write tools fail closed even
+ * if transport-level `authInfo` mapping is absent. Permits unauthenticated unit
+ * test contexts where neither `authInfo` nor `grantedScopes` is supplied.
+ */
+export function createWriteScopeChallenge(
+  grantedScopes?: readonly string[],
+): ScopeChallengeHandler {
+  return ({ authInfo }) => {
+    const scopes = authInfo?.scopes ?? grantedScopes;
+    if (scopes === undefined || hasWriteScope(scopes)) {
+      return undefined;
+    }
+    return {
+      scopes: [OAUTH_SCOPE_READ, OAUTH_SCOPE_WRITE],
+      errorDescription: "Write access requires the 'lightroom:write' scope.",
+    };
+  };
+}
+
+/**
+ * Default incremental OAuth scope step-up handler for catalog-mutating tools.
+ */
+export const requireWriteScope: ScopeChallengeHandler = createWriteScopeChallenge();
+
+/**
+ * Builds a best-effort `ProgressReporter` bound to the client's `progressToken`.
+ * Returns `undefined` when the request did not supply a `progressToken` so
+ * clients without progress tracking remain on plain `application/json`.
+ */
+export function createProgressNotifier(
+  extra: Pick<ServerContext, "mcpReq">,
+): ProgressReporter | undefined {
+  const progressToken = extra.mcpReq._meta?.progressToken;
+  if (progressToken === undefined) return undefined;
+  return async ({ progress, total, message }) => {
+    try {
+      await extra.mcpReq.notify({
+        method: "notifications/progress",
+        params: {
+          progressToken,
+          progress,
+          ...(total !== undefined ? { total } : {}),
+          ...(message !== undefined ? { message } : {}),
+        },
+      });
+    } catch {
+      // Progress notification delivery is best-effort and must never fail the tool.
+    }
+  };
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === "AbortError") return true;
+  if (err instanceof Error && err.name === "AbortError") return true;
+  return false;
 }
 
 export function formatToolError(err: unknown): string {
@@ -229,11 +315,13 @@ export function formatToolError(err: unknown): string {
 
 /**
  * Runs a tool callback while ensuring any `AdobeReauthRequiredError` flips the
- * per-request sentinel and rethrows so `/mcp` escapes cleanly to HTTP 401.
+ * per-request sentinel and rethrows so `/mcp` escapes cleanly to HTTP 401, and
+ * client-initiated cancellations rethrow instead of being masked as tool errors.
  */
 export async function runTool<T>(
   sentinel: ReauthSentinel,
   fn: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T | { isError: true; content: [{ type: "text"; text: string }] }> {
   try {
     return await fn();
@@ -241,6 +329,9 @@ export async function runTool<T>(
     if (isAdobeReauthRequiredError(err)) {
       sentinel.triggered = true;
       sentinel.reason = err instanceof Error ? err.message : "Adobe session expired.";
+      throw err;
+    }
+    if (signal?.aborted || isAbortError(err)) {
       throw err;
     }
     return {

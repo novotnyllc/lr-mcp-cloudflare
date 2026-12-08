@@ -11,7 +11,9 @@ import {
 } from "../../types.ts";
 import {
   buildToolMeta,
+  createProgressNotifier,
   formatToolError,
+  isAbortError,
   lrHexIdSchema,
   runTool,
   structuredResult,
@@ -106,157 +108,191 @@ export function registerExportTools(server: McpServer, ctx: ToolContext): void {
           .describe("Rendition long-edge size: 'thumbnail2x', '640' (default), '1280', or '2048'."),
       }),
     },
-    async ({ asset_ids, size }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        // Deduplicate while preserving requested order.
-        const seen = new Set<string>();
-        const orderedIds: string[] = [];
-        for (const id of asset_ids) {
-          const lower = id.toLowerCase();
-          if (!seen.has(lower)) {
-            seen.add(lower);
-            orderedIds.push(id);
+    async ({ asset_ids, size }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const signal = extra.mcpReq.signal;
+          const client = ctx.client.withSignal(signal);
+          const onProgress = createProgressNotifier(extra);
+
+          // Deduplicate while preserving requested order.
+          const seen = new Set<string>();
+          const orderedIds: string[] = [];
+          for (const id of asset_ids) {
+            const lower = id.toLowerCase();
+            if (!seen.has(lower)) {
+              seen.add(lower);
+              orderedIds.push(id);
+            }
           }
-        }
 
-        type FetchSlot =
-          | { kind: "image"; assetId: string; bytes?: Uint8Array<ArrayBuffer>; mimeType: string }
-          | { kind: "omitted"; assetId: string }
-          | { kind: "error"; assetId: string; error: string };
+          type FetchSlot =
+            | { kind: "image"; assetId: string; bytes?: Uint8Array<ArrayBuffer>; mimeType: string }
+            | { kind: "omitted"; assetId: string }
+            | { kind: "error"; assetId: string; error: string };
 
-        const slots: Array<FetchSlot | undefined> = new Array(orderedIds.length);
-        const imageBlocks: Array<{ type: "image"; data: string; mimeType: string }> = [];
-        const returnedIds: string[] = [];
-        const errors: Array<{ asset_id: string; error: string }> = [];
-        const omittedAssetIds: string[] = [];
-        let cumulativeBase64Bytes = 0;
-        let nextToEmit = 0;
+          const slots: Array<FetchSlot | undefined> = new Array(orderedIds.length);
+          const imageBlocks: Array<{ type: "image"; data: string; mimeType: string }> = [];
+          const returnedIds: string[] = [];
+          const errors: Array<{ asset_id: string; error: string }> = [];
+          const omittedAssetIds: string[] = [];
+          let cumulativeBase64Bytes = 0;
+          let nextToEmit = 0;
+          let completed = 0;
 
-        const remainingRawBudget = () =>
-          Math.floor(Math.max(0, MAX_VIEW_BASE64_BYTES - cumulativeBase64Bytes) / 4) * 3;
+          const remainingRawBudget = () =>
+            Math.floor(Math.max(0, MAX_VIEW_BASE64_BYTES - cumulativeBase64Bytes) / 4) * 3;
 
-        // Encode completed slots in input order as soon as the head slot settles,
-        // releasing raw byte buffers immediately to keep Worker memory bounded.
-        const drainReadySlots = () => {
-          while (nextToEmit < slots.length && slots[nextToEmit] !== undefined) {
-            const slot = slots[nextToEmit]!;
-            nextToEmit += 1;
-            if (slot.kind === "error") {
-              errors.push({ asset_id: slot.assetId, error: slot.error });
-              continue;
-            }
-            if (slot.kind === "omitted") {
-              omittedAssetIds.push(slot.assetId);
-              continue;
-            }
-            const bytes = slot.bytes;
-            slot.bytes = undefined;
-            if (!bytes) continue;
-
-            const encodedLength = Math.ceil(bytes.byteLength / 3) * 4;
-            if (cumulativeBase64Bytes + encodedLength > MAX_VIEW_BASE64_BYTES) {
-              omittedAssetIds.push(slot.assetId);
-              continue;
-            }
-
-            const base64 = bytesToBase64(bytes);
-            cumulativeBase64Bytes += base64.length;
-            returnedIds.push(slot.assetId);
-            imageBlocks.push({
-              type: "image",
-              data: base64,
-              mimeType: slot.mimeType,
-            });
-          }
-        };
-
-        let nextIndex = 0;
-        let fatalReauthError: unknown = null;
-
-        const worker = async () => {
-          while (!fatalReauthError) {
-            const idx = nextIndex++;
-            if (idx >= orderedIds.length) break;
-            const assetId = orderedIds[idx];
-            const maxRaw = remainingRawBudget();
-            if (maxRaw <= 0) {
-              slots[idx] = { kind: "omitted", assetId };
-              drainReadySlots();
-              continue;
-            }
-            try {
-              const rendition = await ctx.client.getRenditionBytes(assetId, size, maxRaw);
-              slots[idx] = {
-                kind: "image",
-                assetId,
-                bytes: rendition.bytes,
-                mimeType: rendition.contentType || "image/jpeg",
-              };
-            } catch (err) {
-              if (isAdobeReauthRequiredError(err)) {
-                fatalReauthError = err;
-                return;
+          // Encode completed slots in input order as soon as the head slot settles,
+          // releasing raw byte buffers immediately to keep Worker memory bounded.
+          const drainReadySlots = () => {
+            while (nextToEmit < slots.length && slots[nextToEmit] !== undefined) {
+              const slot = slots[nextToEmit]!;
+              nextToEmit += 1;
+              if (slot.kind === "error") {
+                errors.push({ asset_id: slot.assetId, error: slot.error });
+                continue;
               }
-              if (err instanceof LrApiError && (err.subtype === "ResponseTooLarge" || err.status === 413)) {
-                slots[idx] = { kind: "omitted", assetId };
-              } else {
-                slots[idx] = {
-                  kind: "error",
-                  assetId,
-                  error: formatToolError(err),
-                };
+              if (slot.kind === "omitted") {
+                omittedAssetIds.push(slot.assetId);
+                continue;
               }
+              const bytes = slot.bytes;
+              slot.bytes = undefined;
+              if (!bytes) continue;
+
+              const encodedLength = Math.ceil(bytes.byteLength / 3) * 4;
+              if (cumulativeBase64Bytes + encodedLength > MAX_VIEW_BASE64_BYTES) {
+                omittedAssetIds.push(slot.assetId);
+                continue;
+              }
+
+              const base64 = bytesToBase64(bytes);
+              cumulativeBase64Bytes += base64.length;
+              returnedIds.push(slot.assetId);
+              imageBlocks.push({
+                type: "image",
+                data: base64,
+                mimeType: slot.mimeType,
+              });
             }
-            drainReadySlots();
-          }
-        };
-
-        const workerCount = Math.min(VIEW_FETCH_CONCURRENCY, orderedIds.length);
-        await Promise.all(Array.from({ length: workerCount }, () => worker()));
-
-        if (fatalReauthError) {
-          throw fatalReauthError;
-        }
-
-        drainReadySlots();
-
-        const summaryLines = [
-          `Returned ${returnedIds.length} of ${orderedIds.length} photo${orderedIds.length === 1 ? "" : "s"} ` +
-            `(size=${size}, encoded=${cumulativeBase64Bytes} bytes / ${MAX_VIEW_BASE64_BYTES} byte budget).`,
-        ];
-        if (returnedIds.length > 0) {
-          summaryLines.push(`returned_asset_ids: ${returnedIds.join(", ")}`);
-        }
-        if (errors.length > 0) {
-          summaryLines.push(
-            `errors (${errors.length}):\n` +
-              errors.map((e) => `- ${e.asset_id}: ${e.error}`).join("\n"),
-          );
-        }
-        if (omittedAssetIds.length > 0) {
-          const singleTooLargeHint =
-            returnedIds.length === 0
-              ? " Try a smaller size (e.g. '1280' or '640') or use request_export for high-resolution download."
-              : " Call view_photos again with those remaining asset_ids (or use a smaller size such as '1280' or '640').";
-          summaryLines.push(
-            `omitted_asset_ids (${omittedAssetIds.length}, 3.5 MB response budget reached): ${omittedAssetIds.join(", ")}.${singleTooLargeHint}`,
-          );
-        }
-
-        if (returnedIds.length === 0 && errors.length === orderedIds.length) {
-          return {
-            isError: true,
-            content: [{ type: "text" as const, text: summaryLines.join("\n") }],
           };
-        }
 
-        return {
-          content: [
-            { type: "text" as const, text: summaryLines.join("\n") },
-            ...imageBlocks,
-          ],
-        };
-      }),
+          let nextIndex = 0;
+          let fatalReauthError: unknown = null;
+          let fatalAbortError: unknown = null;
+
+          const worker = async () => {
+            while (!fatalReauthError && !fatalAbortError && !signal.aborted) {
+              const idx = nextIndex++;
+              if (idx >= orderedIds.length) break;
+              if (signal.aborted) break;
+              const assetId = orderedIds[idx];
+              const maxRaw = remainingRawBudget();
+              if (maxRaw <= 0) {
+                slots[idx] = { kind: "omitted", assetId };
+                drainReadySlots();
+                completed += 1;
+                if (onProgress && !signal.aborted) {
+                  await onProgress({
+                    progress: completed,
+                    total: orderedIds.length,
+                    message: `Processed ${completed} of ${orderedIds.length} photo${orderedIds.length === 1 ? "" : "s"}.`,
+                  });
+                }
+                continue;
+              }
+              try {
+                const rendition = await client.getRenditionBytes(assetId, size, maxRaw);
+                slots[idx] = {
+                  kind: "image",
+                  assetId,
+                  bytes: rendition.bytes,
+                  mimeType: rendition.contentType || "image/jpeg",
+                };
+              } catch (err) {
+                if (isAdobeReauthRequiredError(err)) {
+                  fatalReauthError = err;
+                  return;
+                }
+                if (signal.aborted || isAbortError(err)) {
+                  fatalAbortError = err;
+                  return;
+                }
+                if (err instanceof LrApiError && (err.subtype === "ResponseTooLarge" || err.status === 413)) {
+                  slots[idx] = { kind: "omitted", assetId };
+                } else {
+                  slots[idx] = {
+                    kind: "error",
+                    assetId,
+                    error: formatToolError(err),
+                  };
+                }
+              }
+              drainReadySlots();
+              completed += 1;
+              if (onProgress && !signal.aborted) {
+                await onProgress({
+                  progress: completed,
+                  total: orderedIds.length,
+                  message: `Processed ${completed} of ${orderedIds.length} photo${orderedIds.length === 1 ? "" : "s"}.`,
+                });
+              }
+            }
+          };
+
+          const workerCount = Math.min(VIEW_FETCH_CONCURRENCY, orderedIds.length);
+          await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+          if (fatalReauthError) {
+            throw fatalReauthError;
+          }
+          if (fatalAbortError || signal.aborted) {
+            throw fatalAbortError ?? signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+          }
+
+          drainReadySlots();
+
+          const summaryLines = [
+            `Returned ${returnedIds.length} of ${orderedIds.length} photo${orderedIds.length === 1 ? "" : "s"} ` +
+              `(size=${size}, encoded=${cumulativeBase64Bytes} bytes / ${MAX_VIEW_BASE64_BYTES} byte budget).`,
+          ];
+          if (returnedIds.length > 0) {
+            summaryLines.push(`returned_asset_ids: ${returnedIds.join(", ")}`);
+          }
+          if (errors.length > 0) {
+            summaryLines.push(
+              `errors (${errors.length}):\n` +
+                errors.map((e) => `- ${e.asset_id}: ${e.error}`).join("\n"),
+            );
+          }
+          if (omittedAssetIds.length > 0) {
+            const singleTooLargeHint =
+              returnedIds.length === 0
+                ? " Try a smaller size (e.g. '1280' or '640') or use request_export for high-resolution download."
+                : " Call view_photos again with those remaining asset_ids (or use a smaller size such as '1280' or '640').";
+            summaryLines.push(
+              `omitted_asset_ids (${omittedAssetIds.length}, 3.5 MB response budget reached): ${omittedAssetIds.join(", ")}.${singleTooLargeHint}`,
+            );
+          }
+
+          if (returnedIds.length === 0 && errors.length === orderedIds.length) {
+            return {
+              isError: true,
+              content: [{ type: "text" as const, text: summaryLines.join("\n") }],
+            };
+          }
+
+          return {
+            content: [
+              { type: "text" as const, text: summaryLines.join("\n") },
+              ...imageBlocks,
+            ],
+          };
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 15. request_export
@@ -297,88 +333,97 @@ export function registerExportTools(server: McpServer, ctx: ToolContext): void {
       }),
       outputSchema: ExportStatusOutputSchema,
     },
-    async ({ asset_id, kind, long_side, gain_map, include_actions, include_author, filename }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const res = await ctx.client.requestExport({
-          assetId: asset_id,
-          kind,
-          ...(long_side !== undefined ? { longSide: long_side } : {}),
-          ...(gain_map !== undefined ? { gainMap: gain_map } : {}),
-          ...(include_actions !== undefined || include_author !== undefined
-            ? {
-                c2paSettings: {
-                  ...(include_actions !== undefined ? { includeActions: include_actions } : {}),
-                  ...(include_author !== undefined ? { includeAuthor: include_author } : {}),
-                },
-              }
-            : {}),
-        });
+    async ({ asset_id, kind, long_side, gain_map, include_actions, include_author, filename }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const onProgress = createProgressNotifier(extra);
+          const res = await client.requestExport(
+            {
+              assetId: asset_id,
+              kind,
+              ...(long_side !== undefined ? { longSide: long_side } : {}),
+              ...(gain_map !== undefined ? { gainMap: gain_map } : {}),
+              ...(include_actions !== undefined || include_author !== undefined
+                ? {
+                    c2paSettings: {
+                      ...(include_actions !== undefined ? { includeActions: include_actions } : {}),
+                      ...(include_author !== undefined ? { includeAuthor: include_author } : {}),
+                    },
+                  }
+                : {}),
+            },
+            onProgress ? { onProgress } : undefined,
+          );
 
-        const now = Math.floor(Date.now() / 1000);
-        const origin = ctx.env.PUBLIC_ORIGIN.replace(/\/+$/, "");
+          const now = Math.floor(Date.now() / 1000);
+          const origin = ctx.env.PUBLIC_ORIGIN.replace(/\/+$/, "");
 
-        if (res.status === "unentitled" || res.status === "unsupported" || !res.targetPath) {
-          const finalStatus = res.status === "unentitled" ? "unentitled" : "unsupported";
-          const message = formatExportMessage(finalStatus, kind, asset_id);
-          return structuredResult(message, {
-            status: finalStatus,
-            asset_id,
-            kind,
-            message,
-          });
-        }
+          if (res.status === "unentitled" || res.status === "unsupported" || !res.targetPath) {
+            const finalStatus = res.status === "unentitled" ? "unentitled" : "unsupported";
+            const message = formatExportMessage(finalStatus, kind, asset_id);
+            return structuredResult(message, {
+              status: finalStatus,
+              asset_id,
+              kind,
+              message,
+            });
+          }
 
-        const handlePayload: ExportHandlePayload = {
-          v: 1,
-          accountId: ctx.props.accountId,
-          catalogId: res.catalogId,
-          assetId: asset_id,
-          kind,
-          targetPath: res.targetPath,
-          ...(filename ? { filename } : {}),
-          exp: now + EXPORT_HANDLE_TTL_SECONDS,
-        };
-        const exportHandle = await signToken(
-          ctx.env.ADOBE_CLIENT_SECRET,
-          EXPORT_HANDLE_DOMAIN,
-          handlePayload,
-        );
-
-        if (res.status === "ready") {
-          const expiresAt = now + DOWNLOAD_URL_TTL_SECONDS;
-          const downloadToken = await mintTransferToken(ctx.env.ADOBE_CLIENT_SECRET, {
+          const handlePayload: ExportHandlePayload = {
             v: 1,
-            kind: "download",
             accountId: ctx.props.accountId,
-            email: ctx.props.email,
             catalogId: res.catalogId,
             assetId: asset_id,
+            kind,
             targetPath: res.targetPath,
             ...(filename ? { filename } : {}),
-            exp: expiresAt,
-          });
-          const downloadUrl = `${origin}/download/${downloadToken}`;
-          const message = formatExportMessage("ready", kind, asset_id, downloadUrl, exportHandle);
+            exp: now + EXPORT_HANDLE_TTL_SECONDS,
+          };
+          const exportHandle = await signToken(
+            ctx.env.ADOBE_CLIENT_SECRET,
+            EXPORT_HANDLE_DOMAIN,
+            handlePayload,
+          );
+
+          if (res.status === "ready") {
+            const expiresAt = now + DOWNLOAD_URL_TTL_SECONDS;
+            const downloadToken = await mintTransferToken(ctx.env.ADOBE_CLIENT_SECRET, {
+              v: 1,
+              kind: "download",
+              accountId: ctx.props.accountId,
+              email: ctx.props.email,
+              catalogId: res.catalogId,
+              assetId: asset_id,
+              targetPath: res.targetPath,
+              ...(filename ? { filename } : {}),
+              exp: expiresAt,
+            });
+            const downloadUrl = `${origin}/download/${downloadToken}`;
+            const message = formatExportMessage("ready", kind, asset_id, downloadUrl, exportHandle);
+            return structuredResult(message, {
+              status: "ready",
+              asset_id,
+              kind,
+              export_handle: exportHandle,
+              download_url: downloadUrl,
+              expires_at: expiresAt,
+              message,
+            });
+          }
+
+          const message = formatExportMessage("pending", kind, asset_id, undefined, exportHandle);
           return structuredResult(message, {
-            status: "ready",
+            status: "pending",
             asset_id,
             kind,
             export_handle: exportHandle,
-            download_url: downloadUrl,
-            expires_at: expiresAt,
             message,
           });
-        }
-
-        const message = formatExportMessage("pending", kind, asset_id, undefined, exportHandle);
-        return structuredResult(message, {
-          status: "pending",
-          asset_id,
-          kind,
-          export_handle: exportHandle,
-          message,
-        });
-      }),
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 16. get_export
@@ -404,69 +449,74 @@ export function registerExportTools(server: McpServer, ctx: ToolContext): void {
       }),
       outputSchema: ExportStatusOutputSchema,
     },
-    async ({ export_handle, filename }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const verified = await verifyToken<ExportHandlePayload>(
-          ctx.env.ADOBE_CLIENT_SECRET,
-          EXPORT_HANDLE_DOMAIN,
-          export_handle,
-        );
-        if (!verified.ok) {
-          throw new Error(
-            verified.reason === "expired"
-              ? "Export handle expired. Call request_export to start a new export."
-              : "Invalid export_handle signature or format.",
+    async ({ export_handle, filename }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const verified = await verifyToken<ExportHandlePayload>(
+            ctx.env.ADOBE_CLIENT_SECRET,
+            EXPORT_HANDLE_DOMAIN,
+            export_handle,
           );
-        }
-        const payload = verified.payload;
-        if (
-          payload.v !== 1 ||
-          payload.accountId !== ctx.props.accountId ||
-          !LR_HEX_ID_REGEX.test(payload.catalogId) ||
-          !LR_HEX_ID_REGEX.test(payload.assetId)
-        ) {
-          throw new Error("Export handle does not belong to the current Lightroom account.");
-        }
+          if (!verified.ok) {
+            throw new Error(
+              verified.reason === "expired"
+                ? "Export handle expired. Call request_export to start a new export."
+                : "Invalid export_handle signature or format.",
+            );
+          }
+          const payload = verified.payload;
+          if (
+            payload.v !== 1 ||
+            payload.accountId !== ctx.props.accountId ||
+            !LR_HEX_ID_REGEX.test(payload.catalogId) ||
+            !LR_HEX_ID_REGEX.test(payload.assetId)
+          ) {
+            throw new Error("Export handle does not belong to the current Lightroom account.");
+          }
 
-        const probeStatus = await ctx.client.probeReady(payload.targetPath);
-        const now = Math.floor(Date.now() / 1000);
-        const origin = ctx.env.PUBLIC_ORIGIN.replace(/\/+$/, "");
+          const probeStatus = await client.probeReady(payload.targetPath);
+          const now = Math.floor(Date.now() / 1000);
+          const origin = ctx.env.PUBLIC_ORIGIN.replace(/\/+$/, "");
 
-        if (probeStatus === "ready") {
-          const expiresAt = now + DOWNLOAD_URL_TTL_SECONDS;
-          const effectiveFilename = filename ?? payload.filename;
-          const downloadToken = await mintTransferToken(ctx.env.ADOBE_CLIENT_SECRET, {
-            v: 1,
-            kind: "download",
-            accountId: ctx.props.accountId,
-            email: ctx.props.email,
-            catalogId: payload.catalogId,
-            assetId: payload.assetId,
-            targetPath: payload.targetPath,
-            ...(effectiveFilename ? { filename: effectiveFilename } : {}),
-            exp: expiresAt,
-          });
-          const downloadUrl = `${origin}/download/${downloadToken}`;
-          const message = formatExportMessage("ready", payload.kind, payload.assetId, downloadUrl, export_handle);
+          if (probeStatus === "ready") {
+            const expiresAt = now + DOWNLOAD_URL_TTL_SECONDS;
+            const effectiveFilename = filename ?? payload.filename;
+            const downloadToken = await mintTransferToken(ctx.env.ADOBE_CLIENT_SECRET, {
+              v: 1,
+              kind: "download",
+              accountId: ctx.props.accountId,
+              email: ctx.props.email,
+              catalogId: payload.catalogId,
+              assetId: payload.assetId,
+              targetPath: payload.targetPath,
+              ...(effectiveFilename ? { filename: effectiveFilename } : {}),
+              exp: expiresAt,
+            });
+            const downloadUrl = `${origin}/download/${downloadToken}`;
+            const message = formatExportMessage("ready", payload.kind, payload.assetId, downloadUrl, export_handle);
+            return structuredResult(message, {
+              status: "ready",
+              asset_id: payload.assetId,
+              kind: payload.kind,
+              export_handle,
+              download_url: downloadUrl,
+              expires_at: expiresAt,
+              message,
+            });
+          }
+
+          const message = formatExportMessage(probeStatus, payload.kind, payload.assetId, undefined, export_handle);
           return structuredResult(message, {
-            status: "ready",
+            status: probeStatus,
             asset_id: payload.assetId,
             kind: payload.kind,
             export_handle,
-            download_url: downloadUrl,
-            expires_at: expiresAt,
             message,
           });
-        }
-
-        const message = formatExportMessage(probeStatus, payload.kind, payload.assetId, undefined, export_handle);
-        return structuredResult(message, {
-          status: probeStatus,
-          asset_id: payload.assetId,
-          kind: payload.kind,
-          export_handle,
-          message,
-        });
-      }),
+        },
+        extra.mcpReq.signal,
+      ),
   );
 }

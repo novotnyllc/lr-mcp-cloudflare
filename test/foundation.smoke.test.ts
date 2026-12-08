@@ -150,7 +150,6 @@ describe("U1 foundation smoke", () => {
         return server;
       },
       {
-        responseMode: "json",
         allowedHostnames: ["lr.example.test"],
         allowedOriginHostnames: "*",
       },

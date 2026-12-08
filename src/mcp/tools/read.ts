@@ -8,6 +8,7 @@ import {
   AssetSummarySchema,
   buildToolMeta,
   CatalogInfoSchema,
+  createProgressNotifier,
   lrHexIdSchema,
   PresetInfoSchema,
   runTool,
@@ -164,22 +165,27 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
         catalog_id: z.string().optional(),
       }),
     },
-    async ({ include_health }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        if (include_health) {
-          const health = await ctx.client.health();
-          return structuredResult(
-            formatAccountText(health.account, health.ok, health.catalog.id),
-            {
-              account: health.account,
-              health_ok: health.ok,
-              catalog_id: health.catalog.id,
-            },
-          );
-        }
-        const account = await ctx.client.getAccount();
-        return structuredResult(formatAccountText(account), { account });
-      }),
+    async ({ include_health }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          if (include_health) {
+            const health = await client.health();
+            return structuredResult(
+              formatAccountText(health.account, health.ok, health.catalog.id),
+              {
+                account: health.account,
+                health_ok: health.ok,
+                catalog_id: health.catalog.id,
+              },
+            );
+          }
+          const account = await client.getAccount();
+          return structuredResult(formatAccountText(account), { account });
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 2. get_catalog
@@ -202,20 +208,25 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
         catalog: CatalogInfoSchema,
       }),
     },
-    async ({ force_refresh }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const catalog = await ctx.client.getCatalog({ forceRefresh: force_refresh });
-        const text = [
-          `Catalog: ${catalog.name ?? "(unnamed)"} (${catalog.id})`,
-          `Subtype: ${catalog.subtype ?? "unknown"}`,
-          catalog.updated ? `Updated: ${catalog.updated}` : null,
-          catalog.assetCount !== null ? `Assets: ${catalog.assetCount}` : null,
-          catalog.albumCount !== null ? `Albums: ${catalog.albumCount}` : null,
-        ]
-          .filter(Boolean)
-          .join("\n");
-        return structuredResult(text, { catalog });
-      }),
+    async ({ force_refresh }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const catalog = await client.getCatalog({ forceRefresh: force_refresh });
+          const text = [
+            `Catalog: ${catalog.name ?? "(unnamed)"} (${catalog.id})`,
+            `Subtype: ${catalog.subtype ?? "unknown"}`,
+            catalog.updated ? `Updated: ${catalog.updated}` : null,
+            catalog.assetCount !== null ? `Assets: ${catalog.assetCount}` : null,
+            catalog.albumCount !== null ? `Albums: ${catalog.albumCount}` : null,
+          ]
+            .filter(Boolean)
+            .join("\n");
+          return structuredResult(text, { catalog });
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 3. list_albums
@@ -265,89 +276,94 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
         uncounted_album_ids: z.array(z.string()),
       }),
     },
-    async ({ query, subtype, parent_id, include_folders, include_counts, limit }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        // Fetch full list first (cached 60s in DO) so nested Folder / Album paths always resolve accurately.
-        const allResult = await ctx.client.listAlbums({ includeCounts: false });
-        const pathMap = computeAlbumPaths(allResult.albums);
+    async ({ query, subtype, parent_id, include_folders, include_counts, limit }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          // Fetch full list first (cached 60s in DO) so nested Folder / Album paths always resolve accurately.
+          const allResult = await client.listAlbums({ includeCounts: false });
+          const pathMap = computeAlbumPaths(allResult.albums);
 
-        const needle = query?.trim().toLowerCase();
-        const isFolder = (s: string | null) => s === "collection_set" || s === "project_set";
+          const needle = query?.trim().toLowerCase();
+          const isFolder = (s: string | null) => s === "collection_set" || s === "project_set";
 
-        // Filter, sort by full path, and slice to `limit` BEFORE counting selected album IDs
-        // so enabling `include_counts` never changes which albums are returned or wastes budget.
-        const filtered = allResult.albums
-          .filter((album) => {
-            if (subtype && album.subtype !== subtype) return false;
-            if (parent_id && album.parentId !== parent_id) return false;
-            if (!include_folders && isFolder(album.subtype)) return false;
-            if (needle) {
-              const path = (pathMap.get(album.id) ?? album.name ?? "").toLowerCase();
-              if (!path.includes(needle)) return false;
-            }
-            return true;
-          })
-          .map((album) => ({
-            ...album,
-            path: pathMap.get(album.id) ?? album.name ?? "(untitled)",
-          }))
-          .sort((a, b) => a.path.localeCompare(b.path));
+          // Filter, sort by full path, and slice to `limit` BEFORE counting selected album IDs
+          // so enabling `include_counts` never changes which albums are returned or wastes budget.
+          const filtered = allResult.albums
+            .filter((album) => {
+              if (subtype && album.subtype !== subtype) return false;
+              if (parent_id && album.parentId !== parent_id) return false;
+              if (!include_folders && isFolder(album.subtype)) return false;
+              if (needle) {
+                const path = (pathMap.get(album.id) ?? album.name ?? "").toLowerCase();
+                if (!path.includes(needle)) return false;
+              }
+              return true;
+            })
+            .map((album) => ({
+              ...album,
+              path: pathMap.get(album.id) ?? album.name ?? "(untitled)",
+            }))
+            .sort((a, b) => a.path.localeCompare(b.path));
 
-        let sliced = limit !== undefined ? filtered.slice(0, limit) : filtered;
-        let countsIncomplete = false;
-        let uncountedAlbumIds: string[] = [];
+          let sliced = limit !== undefined ? filtered.slice(0, limit) : filtered;
+          let countsIncomplete = false;
+          let uncountedAlbumIds: string[] = [];
 
-        if (include_counts && sliced.length > 0) {
-          const counted = await ctx.client.listAlbums({
-            includeCounts: true,
-            albumIds: sliced.map((a) => a.id),
+          if (include_counts && sliced.length > 0) {
+            const counted = await client.listAlbums({
+              includeCounts: true,
+              albumIds: sliced.map((a) => a.id),
+            });
+            const countById = new Map(counted.albums.map((a) => [a.id, a.assetCount]));
+            sliced = sliced.map((album) =>
+              countById.has(album.id) ? { ...album, assetCount: countById.get(album.id) } : album,
+            );
+            countsIncomplete = counted.countsIncomplete;
+            uncountedAlbumIds = counted.uncountedAlbumIds;
+          }
+
+          const returnedIdSet = new Set(sliced.map((a) => a.id));
+          const relevantUncounted = uncountedAlbumIds.filter((id) => returnedIdSet.has(id));
+          const effectiveIncomplete = countsIncomplete && (relevantUncounted.length > 0 || sliced.length === 0);
+
+          const lines = sliced.map((album) => {
+            const tag =
+              album.subtype === "collection_set"
+                ? "[folder] "
+                : album.subtype === "project_set"
+                  ? "[project_set] "
+                  : album.subtype === "project"
+                    ? "[project] "
+                    : "";
+            const countText =
+              include_counts && !isFolder(album.subtype)
+                ? `  ${album.assetCount ?? "?"} photo${album.assetCount === 1 ? "" : "s"}`
+                : "";
+            return `${tag}${album.path} (${album.id})${countText}`;
           });
-          const countById = new Map(counted.albums.map((a) => [a.id, a.assetCount]));
-          sliced = sliced.map((album) =>
-            countById.has(album.id) ? { ...album, assetCount: countById.get(album.id) } : album,
+
+          const header =
+            sliced.length === 0
+              ? "No matching Lightroom albums."
+              : `${sliced.length} Lightroom album${sliced.length === 1 ? "" : "s"}` +
+                (effectiveIncomplete
+                  ? ` (${relevantUncounted.length} uncounted due to subrequest budget — call again or filter with query)`
+                  : "");
+
+          return structuredResult(
+            lines.length > 0 ? `${header}\n${lines.join("\n")}` : header,
+            {
+              albums: sliced,
+              total_returned: sliced.length,
+              counts_incomplete: effectiveIncomplete,
+              uncounted_album_ids: relevantUncounted,
+            },
           );
-          countsIncomplete = counted.countsIncomplete;
-          uncountedAlbumIds = counted.uncountedAlbumIds;
-        }
-
-        const returnedIdSet = new Set(sliced.map((a) => a.id));
-        const relevantUncounted = uncountedAlbumIds.filter((id) => returnedIdSet.has(id));
-        const effectiveIncomplete = countsIncomplete && (relevantUncounted.length > 0 || sliced.length === 0);
-
-        const lines = sliced.map((album) => {
-          const tag =
-            album.subtype === "collection_set"
-              ? "[folder] "
-              : album.subtype === "project_set"
-                ? "[project_set] "
-                : album.subtype === "project"
-                  ? "[project] "
-                  : "";
-          const countText =
-            include_counts && !isFolder(album.subtype)
-              ? `  ${album.assetCount ?? "?"} photo${album.assetCount === 1 ? "" : "s"}`
-              : "";
-          return `${tag}${album.path} (${album.id})${countText}`;
-        });
-
-        const header =
-          sliced.length === 0
-            ? "No matching Lightroom albums."
-            : `${sliced.length} Lightroom album${sliced.length === 1 ? "" : "s"}` +
-              (effectiveIncomplete
-                ? ` (${relevantUncounted.length} uncounted due to subrequest budget — call again or filter with query)`
-                : "");
-
-        return structuredResult(
-          lines.length > 0 ? `${header}\n${lines.join("\n")}` : header,
-          {
-            albums: sliced,
-            total_returned: sliced.length,
-            counts_incomplete: effectiveIncomplete,
-            uncounted_album_ids: relevantUncounted,
-          },
-        );
-      }),
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 4. get_album
@@ -366,20 +382,25 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
         album: AlbumInfoSchema,
       }),
     },
-    async ({ album_id }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const album = await ctx.client.getAlbum(album_id);
-        const text = [
-          `Album: ${album.name ?? "(untitled)"} (${album.id})`,
-          `Subtype: ${album.subtype ?? "unknown"} | Sort: ${album.sortOrder}`,
-          album.parentId ? `Parent: ${album.parentId}` : null,
-          album.coverAssetId ? `Cover asset: ${album.coverAssetId}` : null,
-          album.updated ? `Updated: ${album.updated}` : null,
-        ]
-          .filter(Boolean)
-          .join("\n");
-        return structuredResult(text, { album });
-      }),
+    async ({ album_id }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const album = await client.getAlbum(album_id);
+          const text = [
+            `Album: ${album.name ?? "(untitled)"} (${album.id})`,
+            `Subtype: ${album.subtype ?? "unknown"} | Sort: ${album.sortOrder}`,
+            album.parentId ? `Parent: ${album.parentId}` : null,
+            album.coverAssetId ? `Cover asset: ${album.coverAssetId}` : null,
+            album.updated ? `Updated: ${album.updated}` : null,
+          ]
+            .filter(Boolean)
+            .join("\n");
+          return structuredResult(text, { album });
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 5. list_photos
@@ -495,59 +516,66 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
         pages_scanned: z.number().int(),
       }),
     },
-    async (args) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const res = await ctx.client.listPhotos({
-          albumId: args.album_id,
-          capturedAfter: args.captured_after,
-          capturedBefore: args.captured_before,
-          includeUndated: args.include_undated,
-          subtype: args.subtype,
-          keyword: args.keyword,
-          text: args.text,
-          hasGps: args.has_gps,
-          locationText: args.location,
-          orientation: args.orientation,
-          minRating: args.min_rating,
-          maxRating: args.max_rating,
-          unrated: args.unrated,
-          flag: args.flag,
-          hourFrom: args.hour_from,
-          hourTo: args.hour_to,
-          minFnumber: args.min_fnumber,
-          maxFnumber: args.max_fnumber,
-          camera: args.camera,
-          lens: args.lens,
-          edited: args.edited,
-          sort: args.sort,
-          limit: args.limit,
-          cursor: args.cursor,
-        });
-        const truncated = Boolean(res.truncatedByBudget);
-        const pages = res.pagesScanned ?? 0;
-        const notes = [
-          `scanned ${pages} page${pages === 1 ? "" : "s"}`,
-          res.hasMore && res.nextCursor
-            ? `more available (next_cursor=${res.nextCursor})`
-            : res.hasMore
-              ? "more available (pass next_cursor to continue)"
-              : null,
-          truncated ? "paused at scan budget" : null,
-        ].filter(Boolean);
-        const header = `${res.totalReturned} photo${res.totalReturned === 1 ? "" : "s"} (${notes.join("; ")})`;
-        const lines = res.items.map(formatPhotoLine);
-        return structuredResult(
-          lines.length > 0 ? `${header}\n${lines.join("\n")}` : header,
-          {
-            items: res.items,
-            total_returned: res.totalReturned,
-            has_more: res.hasMore,
-            next_cursor: res.nextCursor,
-            truncated_by_budget: truncated,
-            pages_scanned: pages,
-          },
-        );
-      }),
+    async (args, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const onProgress = createProgressNotifier(extra);
+          const res = await client.listPhotos({
+            albumId: args.album_id,
+            capturedAfter: args.captured_after,
+            capturedBefore: args.captured_before,
+            includeUndated: args.include_undated,
+            subtype: args.subtype,
+            keyword: args.keyword,
+            text: args.text,
+            hasGps: args.has_gps,
+            locationText: args.location,
+            orientation: args.orientation,
+            minRating: args.min_rating,
+            maxRating: args.max_rating,
+            unrated: args.unrated,
+            flag: args.flag,
+            hourFrom: args.hour_from,
+            hourTo: args.hour_to,
+            minFnumber: args.min_fnumber,
+            maxFnumber: args.max_fnumber,
+            camera: args.camera,
+            lens: args.lens,
+            edited: args.edited,
+            sort: args.sort,
+            limit: args.limit,
+            cursor: args.cursor,
+            ...(onProgress ? { onProgress } : {}),
+          });
+          const truncated = Boolean(res.truncatedByBudget);
+          const pages = res.pagesScanned ?? 0;
+          const notes = [
+            `scanned ${pages} page${pages === 1 ? "" : "s"}`,
+            res.hasMore && res.nextCursor
+              ? `more available (next_cursor=${res.nextCursor})`
+              : res.hasMore
+                ? "more available (pass next_cursor to continue)"
+                : null,
+            truncated ? "paused at scan budget" : null,
+          ].filter(Boolean);
+          const header = `${res.totalReturned} photo${res.totalReturned === 1 ? "" : "s"} (${notes.join("; ")})`;
+          const lines = res.items.map(formatPhotoLine);
+          return structuredResult(
+            lines.length > 0 ? `${header}\n${lines.join("\n")}` : header,
+            {
+              items: res.items,
+              total_returned: res.totalReturned,
+              has_more: res.hasMore,
+              next_cursor: res.nextCursor,
+              truncated_by_budget: truncated,
+              pages_scanned: pages,
+            },
+          );
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 6. get_photo
@@ -571,11 +599,16 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
         asset: AssetDetailSchema,
       }),
     },
-    async ({ asset_id, develop_mode }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const asset = await ctx.client.getPhoto(asset_id, { xmpMode: develop_mode });
-        return structuredResult(formatPhotoDetailText(asset), { asset });
-      }),
+    async ({ asset_id, develop_mode }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const asset = await client.getPhoto(asset_id, { xmpMode: develop_mode });
+          return structuredResult(formatPhotoDetailText(asset), { asset });
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 7. get_photos
@@ -600,32 +633,45 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
         missing_ids: z.array(z.string()),
       }),
     },
-    async ({ asset_ids }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const items = await ctx.client.getPhotosByIds(asset_ids);
-        const foundIds = new Set(items.map((item) => item.id.toLowerCase()));
-        const seenMissing = new Set<string>();
-        const missingIds: string[] = [];
-        for (const id of asset_ids) {
-          const lower = id.toLowerCase();
-          if (!foundIds.has(lower) && !seenMissing.has(lower)) {
-            seenMissing.add(lower);
-            missingIds.push(id);
+    async ({ asset_ids }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const onProgress = createProgressNotifier(extra);
+          const items = await client.getPhotosByIds(asset_ids);
+          if (onProgress && asset_ids.length > 1) {
+            await onProgress({
+              progress: asset_ids.length,
+              total: asset_ids.length,
+              message: `Fetched ${items.length} of ${asset_ids.length} Lightroom photos.`,
+            });
           }
-        }
-        const header =
-          `Found ${items.length} of ${asset_ids.length} requested photo${asset_ids.length === 1 ? "" : "s"}` +
-          (missingIds.length > 0 ? ` (${missingIds.length} missing: ${missingIds.join(", ")})` : "");
-        const lines = items.map(formatPhotoLine);
-        return structuredResult(
-          lines.length > 0 ? `${header}\n${lines.join("\n")}` : header,
-          {
-            items,
-            total_returned: items.length,
-            missing_ids: missingIds,
-          },
-        );
-      }),
+          const foundIds = new Set(items.map((item) => item.id.toLowerCase()));
+          const seenMissing = new Set<string>();
+          const missingIds: string[] = [];
+          for (const id of asset_ids) {
+            const lower = id.toLowerCase();
+            if (!foundIds.has(lower) && !seenMissing.has(lower)) {
+              seenMissing.add(lower);
+              missingIds.push(id);
+            }
+          }
+          const header =
+            `Found ${items.length} of ${asset_ids.length} requested photo${asset_ids.length === 1 ? "" : "s"}` +
+            (missingIds.length > 0 ? ` (${missingIds.length} missing: ${missingIds.join(", ")})` : "");
+          const lines = items.map(formatPhotoLine);
+          return structuredResult(
+            lines.length > 0 ? `${header}\n${lines.join("\n")}` : header,
+            {
+              items,
+              total_returned: items.length,
+              missing_ids: missingIds,
+            },
+          );
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 8. list_presets
@@ -671,22 +717,27 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): void {
         total_returned: z.number().int(),
       }),
     },
-    async ({ subtype, group, name, favorite, limit }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const items = await ctx.client.listPresets({ subtype, group, name, favorite, limit });
-        const header = `${items.length} preset${items.length === 1 ? "" : "s"}/profile${items.length === 1 ? "" : "s"}`;
-        const lines = items.map(
-          (p) =>
-            `[${p.subtype}] ${p.group ? `${p.group} / ` : ""}${p.name ?? "(unnamed)"} (${p.id})` +
-            (p.favorite ? " ★" : ""),
-        );
-        return structuredResult(
-          lines.length > 0 ? `${header}\n${lines.join("\n")}` : "No matching presets or profiles.",
-          {
-            items,
-            total_returned: items.length,
-          },
-        );
-      }),
+    async ({ subtype, group, name, favorite, limit }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const items = await client.listPresets({ subtype, group, name, favorite, limit });
+          const header = `${items.length} preset${items.length === 1 ? "" : "s"}/profile${items.length === 1 ? "" : "s"}`;
+          const lines = items.map(
+            (p) =>
+              `[${p.subtype}] ${p.group ? `${p.group} / ` : ""}${p.name ?? "(unnamed)"} (${p.id})` +
+              (p.favorite ? " ★" : ""),
+          );
+          return structuredResult(
+            lines.length > 0 ? `${header}\n${lines.join("\n")}` : "No matching presets or profiles.",
+            {
+              items,
+              total_returned: items.length,
+            },
+          );
+        },
+        extra.mcpReq.signal,
+      ),
   );
 }

@@ -1,8 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { checkDestructiveConfirmation } from "../confirmation.ts";
 import {
   AlbumInfoSchema,
   buildToolMeta,
+  createWriteScopeChallenge,
   lrHexIdSchema,
   runTool,
   structuredResult,
@@ -18,6 +20,7 @@ const HTTP_URL_SCHEMA = z
 const ADOBE_LEX64_ORDER_REGEX = /^[-0-9A-Z_a-z]{1,1024}$/;
 
 export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
+  const writeScopeChallenge = createWriteScopeChallenge(ctx.grantedScopes);
   // 9. create_project_set
   server.registerTool(
     "create_project_set",
@@ -27,6 +30,7 @@ export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
         "Create a server-owned project_set folder to organize project albums. Does not modify regular user collection_set folders.",
         ctx.icons,
       ),
+      scopeChallenge: writeScopeChallenge,
       inputSchema: z.object({
         name: z
           .string()
@@ -50,18 +54,23 @@ export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
         album: AlbumInfoSchema,
       }),
     },
-    async ({ name, parent_id, remote_id, remote_href }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const album = await ctx.client.createProjectSet(name, {
-          ...(parent_id !== undefined ? { parentId: parent_id } : {}),
-          ...(remote_id !== undefined ? { remoteId: remote_id } : {}),
-          ...(remote_href !== undefined ? { remoteHref: remote_href } : {}),
-        });
-        return structuredResult(
-          `Created project_set "${album.name ?? name}" (${album.id}).`,
-          { album },
-        );
-      }),
+    async ({ name, parent_id, remote_id, remote_href }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const album = await client.createProjectSet(name, {
+            ...(parent_id !== undefined ? { parentId: parent_id } : {}),
+            ...(remote_id !== undefined ? { remoteId: remote_id } : {}),
+            ...(remote_href !== undefined ? { remoteHref: remote_href } : {}),
+          });
+          return structuredResult(
+            `Created project_set "${album.name ?? name}" (${album.id}).`,
+            { album },
+          );
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 10. create_project_album
@@ -73,6 +82,7 @@ export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
         "Create a server-owned project album for curating photos. Regular user collection albums cannot be created via Partner API v2.",
         ctx.icons,
       ),
+      scopeChallenge: writeScopeChallenge,
       inputSchema: z.object({
         name: z
           .string()
@@ -96,18 +106,23 @@ export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
         album: AlbumInfoSchema,
       }),
     },
-    async ({ name, parent_id, remote_id, remote_href }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const album = await ctx.client.createProjectAlbum(name, {
-          ...(parent_id !== undefined ? { parentId: parent_id } : {}),
-          ...(remote_id !== undefined ? { remoteId: remote_id } : {}),
-          ...(remote_href !== undefined ? { remoteHref: remote_href } : {}),
-        });
-        return structuredResult(
-          `Created project album "${album.name ?? name}" (${album.id}).`,
-          { album },
-        );
-      }),
+    async ({ name, parent_id, remote_id, remote_href }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const album = await client.createProjectAlbum(name, {
+            ...(parent_id !== undefined ? { parentId: parent_id } : {}),
+            ...(remote_id !== undefined ? { remoteId: remote_id } : {}),
+            ...(remote_href !== undefined ? { remoteHref: remote_href } : {}),
+          });
+          return structuredResult(
+            `Created project album "${album.name ?? name}" (${album.id}).`,
+            { album },
+          );
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 11. update_project_album
@@ -119,6 +134,7 @@ export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
         "Update metadata on a server-owned project or project_set album (name, parent, cover asset, or publishInfo). Cannot modify user-created collection albums.",
         ctx.icons,
       ),
+      scopeChallenge: writeScopeChallenge,
       inputSchema: z.object({
         album_id: lrHexIdSchema("project album ID").describe("32-hex ID of the server-owned project or project_set album."),
         name: z.string().trim().min(1).max(255).optional().describe("New display name."),
@@ -139,32 +155,37 @@ export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
         album: AlbumInfoSchema,
       }),
     },
-    async ({ album_id, name, parent_id, cover_asset_id, remote_id, remote_href }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        if (
-          name === undefined &&
-          parent_id === undefined &&
-          cover_asset_id === undefined &&
-          remote_id === undefined &&
-          remote_href === undefined
-        ) {
-          throw new Error(
-            "Provide at least one field to update (name, parent_id, cover_asset_id, remote_id, or remote_href).",
+    async ({ album_id, name, parent_id, cover_asset_id, remote_id, remote_href }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          if (
+            name === undefined &&
+            parent_id === undefined &&
+            cover_asset_id === undefined &&
+            remote_id === undefined &&
+            remote_href === undefined
+          ) {
+            throw new Error(
+              "Provide at least one field to update (name, parent_id, cover_asset_id, remote_id, or remote_href).",
+            );
+          }
+          const album = await client.updateProjectAlbum({
+            albumId: album_id,
+            ...(name !== undefined ? { name } : {}),
+            ...(parent_id !== undefined ? { parentId: parent_id } : {}),
+            ...(cover_asset_id !== undefined ? { coverAssetId: cover_asset_id } : {}),
+            ...(remote_id !== undefined ? { remoteId: remote_id } : {}),
+            ...(remote_href !== undefined ? { remoteHref: remote_href } : {}),
+          });
+          return structuredResult(
+            `Updated project album "${album.name ?? album.id}" (${album.id}).`,
+            { album },
           );
-        }
-        const album = await ctx.client.updateProjectAlbum({
-          albumId: album_id,
-          ...(name !== undefined ? { name } : {}),
-          ...(parent_id !== undefined ? { parentId: parent_id } : {}),
-          ...(cover_asset_id !== undefined ? { coverAssetId: cover_asset_id } : {}),
-          ...(remote_id !== undefined ? { remoteId: remote_id } : {}),
-          ...(remote_href !== undefined ? { remoteHref: remote_href } : {}),
-        });
-        return structuredResult(
-          `Updated project album "${album.name ?? album.id}" (${album.id}).`,
-          { album },
-        );
-      }),
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 12. add_photos_to_project_album
@@ -176,6 +197,7 @@ export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
         "Add photos or videos to a server-owned project album (automatically chunked at 50 assets/call, with optional custom order, cover selection, and duplicate/failure reporting). Adobe Partner API v2 has no endpoint to remove individual photos from an album.",
         ctx.icons,
       ),
+      scopeChallenge: writeScopeChallenge,
       inputSchema: z.object({
         album_id: lrHexIdSchema("project album ID").describe("32-hex ID of the server-owned project album."),
         asset_ids: z
@@ -222,70 +244,75 @@ export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
         cover_asset_id: z.string().nullable().optional(),
       }),
     },
-    async ({ album_id, asset_ids, items, cover_asset_id }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const hasAssetIds = asset_ids !== undefined && asset_ids.length > 0;
-        const hasItems = items !== undefined && items.length > 0;
-        if (hasAssetIds && hasItems) {
-          throw new Error("Provide either asset_ids or items, not both.");
-        }
-        if (!hasAssetIds && !hasItems) {
-          throw new Error("Provide either asset_ids or items with at least one Lightroom asset ID.");
-        }
-        const normalized: Array<{ assetId: string; order?: string; cover?: boolean }> = [];
-        if (hasItems) {
-          const coverLower = cover_asset_id?.toLowerCase();
-          for (const entry of items!) {
-            normalized.push({
-              assetId: entry.asset_id,
-              ...(entry.order !== undefined ? { order: entry.order } : {}),
-              ...(entry.cover !== undefined
-                ? { cover: entry.cover }
-                : coverLower && entry.asset_id.toLowerCase() === coverLower
-                  ? { cover: true }
-                  : {}),
-            });
+    async ({ album_id, asset_ids, items, cover_asset_id }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const hasAssetIds = asset_ids !== undefined && asset_ids.length > 0;
+          const hasItems = items !== undefined && items.length > 0;
+          if (hasAssetIds && hasItems) {
+            throw new Error("Provide either asset_ids or items, not both.");
           }
-        } else {
-          const coverLower = cover_asset_id?.toLowerCase();
-          for (const id of asset_ids!) {
-            normalized.push({
-              assetId: id,
-              ...(coverLower && id.toLowerCase() === coverLower ? { cover: true } : {}),
-            });
+          if (!hasAssetIds && !hasItems) {
+            throw new Error("Provide either asset_ids or items with at least one Lightroom asset ID.");
           }
-        }
-        if (
-          cover_asset_id &&
-          !normalized.some((item) => item.assetId.toLowerCase() === cover_asset_id.toLowerCase())
-        ) {
-          throw new Error("cover_asset_id must match one of the asset IDs being added to the album.");
-        }
+          const normalized: Array<{ assetId: string; order?: string; cover?: boolean }> = [];
+          if (hasItems) {
+            const coverLower = cover_asset_id?.toLowerCase();
+            for (const entry of items!) {
+              normalized.push({
+                assetId: entry.asset_id,
+                ...(entry.order !== undefined ? { order: entry.order } : {}),
+                ...(entry.cover !== undefined
+                  ? { cover: entry.cover }
+                  : coverLower && entry.asset_id.toLowerCase() === coverLower
+                    ? { cover: true }
+                    : {}),
+              });
+            }
+          } else {
+            const coverLower = cover_asset_id?.toLowerCase();
+            for (const id of asset_ids!) {
+              normalized.push({
+                assetId: id,
+                ...(coverLower && id.toLowerCase() === coverLower ? { cover: true } : {}),
+              });
+            }
+          }
+          if (
+            cover_asset_id &&
+            !normalized.some((item) => item.assetId.toLowerCase() === cover_asset_id.toLowerCase())
+          ) {
+            throw new Error("cover_asset_id must match one of the asset IDs being added to the album.");
+          }
 
-        const res = await ctx.client.addAssetsToProjectAlbum(album_id, normalized);
-        const failed = res.failed.map((f) => ({
-          asset_id: f.assetId,
-          status: f.status,
-          reason: f.reason,
-        }));
-        const summary = [
-          `Album ${res.albumId}: added ${res.addedIds.length}`,
-          res.duplicateIds.length > 0 ? `${res.duplicateIds.length} already present` : null,
-          failed.length > 0 ? `${failed.length} failed` : null,
-          res.coverAssetId ? `cover=${res.coverAssetId}` : null,
-        ]
-          .filter(Boolean)
-          .join(", ");
+          const res = await client.addAssetsToProjectAlbum(album_id, normalized);
+          const failed = res.failed.map((f) => ({
+            asset_id: f.assetId,
+            status: f.status,
+            reason: f.reason,
+          }));
+          const summary = [
+            `Album ${res.albumId}: added ${res.addedIds.length}`,
+            res.duplicateIds.length > 0 ? `${res.duplicateIds.length} already present` : null,
+            failed.length > 0 ? `${failed.length} failed` : null,
+            res.coverAssetId ? `cover=${res.coverAssetId}` : null,
+          ]
+            .filter(Boolean)
+            .join(", ");
 
-        return structuredResult(summary, {
-          album_id: res.albumId,
-          requested_count: res.requestedCount,
-          added_ids: res.addedIds,
-          duplicate_ids: res.duplicateIds,
-          failed,
-          ...(res.coverAssetId !== undefined ? { cover_asset_id: res.coverAssetId } : {}),
-        });
-      }),
+          return structuredResult(summary, {
+            album_id: res.albumId,
+            requested_count: res.requestedCount,
+            added_ids: res.addedIds,
+            duplicate_ids: res.duplicateIds,
+            failed,
+            ...(res.coverAssetId !== undefined ? { cover_asset_id: res.coverAssetId } : {}),
+          });
+        },
+        extra.mcpReq.signal,
+      ),
   );
 
   // 13. delete_project_album
@@ -297,6 +324,7 @@ export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
         "Permanently delete a server-owned project or project_set album (idempotent on 404). Photos inside the album remain in the Lightroom catalog.",
         ctx.icons,
       ),
+      scopeChallenge: writeScopeChallenge,
       inputSchema: z.object({
         album_id: lrHexIdSchema("project album ID").describe("32-hex ID of the server-owned project or project_set album to delete."),
         child_albums: z
@@ -312,18 +340,34 @@ export function registerAlbumTools(server: McpServer, ctx: ToolContext): void {
         deleted_child_albums: z.boolean(),
       }),
     },
-    async ({ album_id, child_albums }) =>
-      runTool(ctx.reauthSentinel, async () => {
-        const res = await ctx.client.deleteProjectAlbum(album_id, { childAlbums: child_albums });
-        const text = res.alreadyAbsent
-          ? `Project album ${res.albumId} was already absent.`
-          : `Deleted project album ${res.albumId}${res.deletedChildAlbums ? " (including child albums)" : ""}. Catalog photos were not deleted.`;
-        return structuredResult(text, {
-          album_id: res.albumId,
-          deleted: res.deleted,
-          already_absent: res.alreadyAbsent,
-          deleted_child_albums: res.deletedChildAlbums,
-        });
-      }),
+    async ({ album_id, child_albums }, extra) =>
+      runTool(
+        ctx.reauthSentinel,
+        async () => {
+          const confirmation = await checkDestructiveConfirmation(ctx.confirmationCodec, extra, {
+            tool: "delete_project_album",
+            era: ctx.era,
+            canonicalArgs: { album_id, delete_children: child_albums },
+            message:
+              `Permanently delete Lightroom project album ${album_id}` +
+              `${child_albums ? " and all of its child project albums" : ""}? ` +
+              "Photos inside the album remain in the Lightroom catalog.",
+          });
+          if (!confirmation.proceed) return confirmation.response;
+
+          const client = ctx.client.withSignal(extra.mcpReq.signal);
+          const res = await client.deleteProjectAlbum(album_id, { childAlbums: child_albums });
+          const text = res.alreadyAbsent
+            ? `Project album ${res.albumId} was already absent.`
+            : `Deleted project album ${res.albumId}${res.deletedChildAlbums ? " (including child albums)" : ""}. Catalog photos were not deleted.`;
+          return structuredResult(text, {
+            album_id: res.albumId,
+            deleted: res.deleted,
+            already_absent: res.alreadyAbsent,
+            deleted_child_albums: res.deletedChildAlbums,
+          });
+        },
+        extra.mcpReq.signal,
+      ),
   );
 }
