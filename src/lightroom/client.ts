@@ -1412,22 +1412,25 @@ export class LightroomClient {
       };
     }
 
+    // Check caller cancellation one final time before crossing the irreversible
+    // asset-creation boundary, then detach metadata creation, master upload, and
+    // optional album linking from caller HTTP disconnects so an in-flight abort
+    // cannot orphan an incomplete asset in the catalog.
+    this.defaultSignal?.throwIfAborted();
+    const committedClient = this.withoutSignal();
+
     const assetId = crypto.randomUUID().replaceAll("-", "");
-    const created = await this.createAssetMetadata(assetId, {
+    const created = await committedClient.createAssetMetadata(assetId, {
       filename: input.filename, captureDate: input.captureDate, sha256, contentType, subtype,
     });
     if (created.duplicate) {
-      const existing = await this.findDuplicateBySha256(sha256);
+      const existing = await committedClient.findDuplicateBySha256(sha256);
       return {
         status: "duplicate", existingAssetId: existing?.id, sha256,
         message: "Lightroom detected a duplicate while creating the asset.",
       };
     }
 
-    // Once Adobe creates irreversible asset metadata, finish uploading the verified
-    // master bytes (and optional album link) independently of client HTTP disconnect
-    // so a mid-upload abort cannot orphan an incomplete asset in the catalog.
-    const committedClient = this.withoutSignal();
     const { id: catalogId } = await committedClient.getCatalog();
     const masterPath = `/v2/catalogs/${catalogId}/assets/${assetId}/master`;
     const ranged = size > this.chunkThreshold;

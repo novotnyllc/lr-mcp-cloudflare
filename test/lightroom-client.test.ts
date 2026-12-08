@@ -1434,7 +1434,7 @@ describe("Lightroom remote photo import", () => {
     },
   );
 
-  it("finishes committed master upload even if caller disconnects after asset metadata creation", async () => {
+  it("detaches irreversible metadata creation and master upload from caller disconnect while honoring pre-commit abort", async () => {
     const controller = new AbortController();
     const bytes = new Uint8Array([10, 20, 30, 40, 50, 60]);
     const expectedSha = await sha256Hex(bytes);
@@ -1445,13 +1445,17 @@ describe("Lightroom remote photo import", () => {
       if (request.url.href === srcUrl) return mediaResponse(bytes, "image/jpeg");
       if (request.url.pathname === `${catalogPath}/assets`) return lrJsonResponse(mockAdobePage([]));
       if (request.method === "PUT" && request.url.pathname.endsWith("/master")) {
+        expect(request.init?.signal).toBeUndefined();
         masterPuts += 1;
         return new Response(null, { status: 201 });
       }
       if (request.method === "PUT") {
+        // Simulate an abort-aware fetch: metadata PUT must NOT receive the caller signal.
         createdId = request.url.pathname.split("/").at(-1);
-        // Caller disconnects right as Adobe commits the irreversible asset record.
         controller.abort(new DOMException("client disconnected", "AbortError"));
+        if (request.init?.signal?.aborted) {
+          throw request.init.signal.reason;
+        }
         return new Response(null, { status: 201 });
       }
       return new Response("unexpected", { status: 404 });
