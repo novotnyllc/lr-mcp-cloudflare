@@ -87,6 +87,54 @@ export type DestructiveConfirmationOutcome =
         | { isError: true; content: [{ type: "text"; text: string }] };
     };
 
+function cancelledResponse(): { isError: true; content: [{ type: "text"; text: string }] } {
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: "Action cancelled by user. No changes were made to Lightroom.",
+      },
+    ],
+  };
+}
+
+/**
+ * Honors an explicit user cancellation (`decline`, `cancel`, or `accept` with
+ * `confirm: false`) carried on an in-flight confirmation retry without ever
+ * issuing a new prompt on fresh calls.
+ */
+export function checkOutstandingCancellation(
+  extra: ServerContext,
+): { isError: true; content: [{ type: "text"; text: string }] } | null {
+  const inputResponses = extra.mcpReq.inputResponses;
+  if (
+    inputResponses === undefined ||
+    !Object.prototype.hasOwnProperty.call(inputResponses, "confirm")
+  ) {
+    return null;
+  }
+  const rawConfirm = (inputResponses as Record<string, unknown>).confirm;
+  const confirmAction =
+    typeof rawConfirm === "object" && rawConfirm !== null
+      ? (rawConfirm as { action?: unknown }).action
+      : undefined;
+  if (confirmAction === "decline" || confirmAction === "cancel") {
+    return cancelledResponse();
+  }
+  if (confirmAction === "accept") {
+    const accepted = acceptedContent(
+      inputResponses,
+      "confirm",
+      DESTRUCTIVE_CONFIRM_SCHEMA,
+    );
+    if (accepted?.confirm === false) {
+      return cancelledResponse();
+    }
+  }
+  return null;
+}
+
 /**
  * Stateless multi-round-trip confirmation gate (`inputRequired.elicit`) for
  * destructive Lightroom tools on MCP 2026-07-28 clients advertising form elicitation.

@@ -4,7 +4,10 @@ import { MAX_SOURCE_URL_IMPORT_BYTES } from "../../lightroom/client.ts";
 import { normalizeMasterMediaType } from "../../lightroom/media-type.ts";
 import { parseDevelopXmp } from "../../lightroom/xmp.ts";
 import { MAX_UPLOAD_CHUNK_BYTES, mintTransferToken } from "../../routes/transfers.ts";
-import { checkDestructiveConfirmation } from "../confirmation.ts";
+import {
+  checkDestructiveConfirmation,
+  checkOutstandingCancellation,
+} from "../confirmation.ts";
 import {
   buildToolMeta,
   createWriteScopeChallenge,
@@ -233,6 +236,9 @@ export function registerDevelopAndImportTools(server: McpServer, ctx: ToolContex
       runTool(
         ctx.reauthSentinel,
         async () => {
+          const cancelled = checkOutstandingCancellation(extra);
+          if (cancelled) return cancelled;
+
           const client = ctx.client.withSignal(extra.mcpReq.signal);
           if (mode === "source_url") {
             const result = await client.importFromSourceUrl(

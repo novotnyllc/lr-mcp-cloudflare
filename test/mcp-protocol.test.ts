@@ -2032,6 +2032,37 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       expect(
         (importDirect.result as { structuredContent: { status: string } }).structuredContent.status,
       ).toBe("upload_ready");
+
+      // In-flight cancellation retries from a pre-deploy confirmation prompt are still honored
+      for (const responsePayload of [
+        { action: "cancel" },
+        { action: "decline" },
+        { action: "accept", content: { confirm: false } },
+      ]) {
+        const cancelledImport = await parseJsonRpcResponse(
+          await handleMcpRequest(
+            mcp2026Request(
+              "tools/call",
+              {
+                name: "import_photo",
+                arguments: { mode: "upload_session", filename: "cancelled.jpg", content_type: "image/jpeg" },
+              },
+              {
+                clientCapabilities: elicitCaps,
+                inputResponses: { confirm: responsePayload },
+              },
+            ),
+            testEnv,
+            makeCtx(props),
+          ),
+        );
+        const cancelledResult = cancelledImport.result as {
+          isError?: boolean;
+          content?: Array<{ type: string; text?: string }>;
+        };
+        expect(cancelledResult.isError).toBe(true);
+        expect(cancelledResult.content?.[0]?.text).toContain("Action cancelled by user");
+      }
     });
 
     it("hardens confirmation retries, legacy era separation, write-scope preflight ordering, and progress 401 escape", async () => {
