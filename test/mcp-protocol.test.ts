@@ -5,6 +5,7 @@ import {
   SERVER_INFO_META_KEY,
 } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createConfirmationCodec } from "../src/mcp/confirmation.ts";
 import {
   SERVER_DESCRIPTION,
   TOOL_ANNOTATIONS,
@@ -1766,7 +1767,7 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       expect(legacyOk.status).toBe(200);
     });
 
-    it("enforces stateless inputRequired.elicit confirmation on delete_project_album, set_develop_xmp, and import_photo", async () => {
+    it("enforces stateless inputRequired.elicit confirmation on delete_project_album and set_develop_xmp, and proceeds directly on import_photo", async () => {
       const accountId = uniqueAccountId();
       await seedVault(accountId);
       const otherAccountId = uniqueAccountId();
@@ -1784,8 +1785,10 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       };
 
       const adobeMutations: string[] = [];
+      const outboundFetches: string[] = [];
       mockFetch((url, init, req) => {
         const method = (init?.method ?? req.method).toUpperCase();
+        outboundFetches.push(`${method} ${url.href}`);
         if (url.pathname === "/v2/account") {
           return lrJsonResponse(mockAdobeAccount({ id: accountId, email: "alice@example.com" }));
         }
@@ -2013,14 +2016,14 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       expect((xmpConfirm.result as { resultType?: string }).resultType).toBe("complete");
       expect(adobeMutations).toHaveLength(1);
 
-      // --- 3. import_photo ---
-      const importRound1 = await parseJsonRpcResponse(
+      // --- 3. import_photo proceeds directly without elicitation confirmation ---
+      const importDirect = await parseJsonRpcResponse(
         await handleMcpRequest(
           mcp2026Request(
             "tools/call",
             {
               name: "import_photo",
-              arguments: { mode: "upload_session", filename: "confirmed.jpg", content_type: "image/jpeg" },
+              arguments: { mode: "upload_session", filename: "direct.jpg", content_type: "image/jpeg" },
             },
             { clientCapabilities: elicitCaps },
           ),
@@ -2028,52 +2031,63 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
           makeCtx(props),
         ),
       );
-      const importPrompt = importRound1.result as { resultType: string; requestState: string };
-      expect(importPrompt.resultType).toBe("input_required");
-
-      // Cancel declines cleanly
-      const importCancel = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            {
-              name: "import_photo",
-              arguments: { mode: "upload_session", filename: "confirmed.jpg", content_type: "image/jpeg" },
-            },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: importPrompt.requestState,
-              inputResponses: { confirm: { action: "cancel" } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
-      expect((importCancel.result as { isError?: boolean }).isError).toBe(true);
-
-      // Confirm succeeds and mints upload_ready session
-      const importConfirm = await parseJsonRpcResponse(
-        await handleMcpRequest(
-          mcp2026Request(
-            "tools/call",
-            {
-              name: "import_photo",
-              arguments: { mode: "upload_session", filename: "confirmed.jpg", content_type: "image/jpeg" },
-            },
-            {
-              clientCapabilities: elicitCaps,
-              requestState: importPrompt.requestState,
-              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
-            },
-          ),
-          testEnv,
-          makeCtx(props),
-        ),
-      );
+      expect((importDirect.result as { resultType?: string }).resultType).toBe("complete");
       expect(
-        (importConfirm.result as { structuredContent: { status: string } }).structuredContent.status,
+        (importDirect.result as { structuredContent: { status: string } }).structuredContent.status,
       ).toBe("upload_ready");
+
+      // In-flight cancellation retries carrying a pre-deploy signed requestState are still honored
+      // for both upload_session and source_url without making any Adobe or source_url fetches.
+      const preDeployCodec = await createConfirmationCodec(
+        testEnv.ADOBE_CLIENT_SECRET,
+        accountId,
+      );
+      const preDeployRequestState = await preDeployCodec.mint(
+        { tool: "import_photo", argsHash: "0".repeat(64) },
+        {} as Parameters<typeof preDeployCodec.mint>[1],
+      );
+      const fetchesBeforeCancels = outboundFetches.length;
+      for (const importArgs of [
+        { mode: "upload_session", filename: "cancelled.jpg", content_type: "image/jpeg" },
+        {
+          mode: "source_url",
+          source_url: "https://cdn.example.com/cancelled.jpg",
+          filename: "cancelled.jpg",
+          content_type: "image/jpeg",
+        },
+      ]) {
+        for (const responsePayload of [
+          { action: "cancel" },
+          { action: "decline" },
+          { action: "accept", content: { confirm: false } },
+        ]) {
+          const cancelledImport = await parseJsonRpcResponse(
+            await handleMcpRequest(
+              mcp2026Request(
+                "tools/call",
+                {
+                  name: "import_photo",
+                  arguments: importArgs,
+                },
+                {
+                  clientCapabilities: elicitCaps,
+                  requestState: preDeployRequestState,
+                  inputResponses: { confirm: responsePayload },
+                },
+              ),
+              testEnv,
+              makeCtx(props),
+            ),
+          );
+          const cancelledResult = cancelledImport.result as {
+            isError?: boolean;
+            content?: Array<{ type: string; text?: string }>;
+          };
+          expect(cancelledResult.isError).toBe(true);
+          expect(cancelledResult.content?.[0]?.text).toContain("Action cancelled by user");
+        }
+      }
+      expect(outboundFetches.slice(fetchesBeforeCancels)).toEqual([]);
     });
 
     it("hardens confirmation retries, legacy era separation, write-scope preflight ordering, and progress 401 escape", async () => {

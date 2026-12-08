@@ -24,31 +24,6 @@ export const DESTRUCTIVE_CONFIRM_SCHEMA = z.object({
 const REQUEST_STATE_TTL_SECONDS = 120;
 const REQUEST_STATE_KEY_DOMAIN = "lr-mcp:request-state-v1:";
 
-const UNSAFE_PROMPT_CHARS_RE = /[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]+/g;
-
-/**
- * Strips ASCII control characters, newlines, and Unicode bidirectional override
- * characters from untrusted strings interpolated into elicitation prompts.
- */
-export function sanitizePromptValue(value: string): string {
-  return value.replace(UNSAFE_PROMPT_CHARS_RE, " ").replace(/\s+/g, " ").trim();
-}
-
-/**
- * Renders an untrusted URL safely for user confirmation prompts by surfacing
- * its parsed host alongside a JSON-quoted, control-character-stripped copy.
- */
-export function formatSafeUrlForPrompt(rawUrl: string | undefined): string {
-  if (!rawUrl) return "(unspecified URL)";
-  const cleaned = sanitizePromptValue(rawUrl);
-  try {
-    const parsed = new URL(cleaned);
-    return `${parsed.host} (${JSON.stringify(cleaned)})`;
-  } catch {
-    return JSON.stringify(cleaned);
-  }
-}
-
 /**
  * Derives a fixed 32-byte HMAC key for MCP `requestState` signing from the
  * Worker's `ADOBE_CLIENT_SECRET`, ensuring `createRequestStateCodec`'s
@@ -111,6 +86,54 @@ export type DestructiveConfirmationOutcome =
         | InputRequiredResult
         | { isError: true; content: [{ type: "text"; text: string }] };
     };
+
+function cancelledResponse(): { isError: true; content: [{ type: "text"; text: string }] } {
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: "Action cancelled by user. No changes were made to Lightroom.",
+      },
+    ],
+  };
+}
+
+/**
+ * Honors an explicit user cancellation (`decline`, `cancel`, or `accept` with
+ * `confirm: false`) carried on an in-flight confirmation retry without ever
+ * issuing a new prompt on fresh calls.
+ */
+export function checkOutstandingCancellation(
+  extra: ServerContext,
+): { isError: true; content: [{ type: "text"; text: string }] } | null {
+  const inputResponses = extra.mcpReq.inputResponses;
+  if (
+    inputResponses === undefined ||
+    !Object.prototype.hasOwnProperty.call(inputResponses, "confirm")
+  ) {
+    return null;
+  }
+  const rawConfirm = (inputResponses as Record<string, unknown>).confirm;
+  const confirmAction =
+    typeof rawConfirm === "object" && rawConfirm !== null
+      ? (rawConfirm as { action?: unknown }).action
+      : undefined;
+  if (confirmAction === "decline" || confirmAction === "cancel") {
+    return cancelledResponse();
+  }
+  if (confirmAction === "accept") {
+    const accepted = acceptedContent(
+      inputResponses,
+      "confirm",
+      DESTRUCTIVE_CONFIRM_SCHEMA,
+    );
+    if (accepted?.confirm === false) {
+      return cancelledResponse();
+    }
+  }
+  return null;
+}
 
 /**
  * Stateless multi-round-trip confirmation gate (`inputRequired.elicit`) for

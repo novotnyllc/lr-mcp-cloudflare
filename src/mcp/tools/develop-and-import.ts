@@ -6,8 +6,7 @@ import { parseDevelopXmp } from "../../lightroom/xmp.ts";
 import { MAX_UPLOAD_CHUNK_BYTES, mintTransferToken } from "../../routes/transfers.ts";
 import {
   checkDestructiveConfirmation,
-  formatSafeUrlForPrompt,
-  sanitizePromptValue,
+  checkOutstandingCancellation,
 } from "../confirmation.ts";
 import {
   buildToolMeta,
@@ -164,13 +163,13 @@ export function registerDevelopAndImportTools(server: McpServer, ctx: ToolContex
       ),
   );
 
-  // 19. import_photo (destructive & irreversible, open-world)
+  // 19. import_photo (additive, open-world)
   server.registerTool(
     "import_photo",
     {
       ...buildToolMeta(
         "import_photo",
-        "IRREVERSIBLE: Import a new photo or video into Adobe Lightroom cloud storage via a public HTTPS source_url or an orphan-free 10-minute signed upload_session URL. Adobe Partner API v2 provides NO asset-deletion endpoint.",
+        "Import a new photo or video into Adobe Lightroom cloud storage via a public HTTPS source_url or an orphan-free 10-minute signed upload_session URL. Adobe Partner API v2 has no asset-deletion endpoint.",
         ctx.icons,
       ),
       scopeChallenge: writeScopeChallenge,
@@ -237,28 +236,8 @@ export function registerDevelopAndImportTools(server: McpServer, ctx: ToolContex
       runTool(
         ctx.reauthSentinel,
         async () => {
-          const safeFilename = sanitizePromptValue(filename);
-          const safeSourceUrl = formatSafeUrlForPrompt(source_url);
-          const confirmation = await checkDestructiveConfirmation(ctx.confirmationCodec, extra, {
-            tool: "import_photo",
-            era: ctx.era,
-            canonicalArgs: {
-              filename,
-              mode,
-              source_url,
-              content_type,
-              capture_date,
-              max_bytes,
-              album_id,
-              sha256,
-            },
-            message:
-              mode === "source_url"
-                ? `Irreversibly import "${safeFilename}" into Adobe Lightroom cloud storage from ${safeSourceUrl}` +
-                  `${album_id ? ` and add it to project album ${album_id}` : ""}? Adobe Partner API v2 has no asset-deletion endpoint.`
-                : `Create a signed upload session to irreversibly import "${safeFilename}" into Adobe Lightroom cloud storage? Once uploaded, Adobe Partner API v2 has no asset-deletion endpoint.`,
-          });
-          if (!confirmation.proceed) return confirmation.response;
+          const cancelled = checkOutstandingCancellation(extra);
+          if (cancelled) return cancelled;
 
           const client = ctx.client.withSignal(extra.mcpReq.signal);
           if (mode === "source_url") {

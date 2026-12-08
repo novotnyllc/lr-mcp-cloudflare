@@ -88,7 +88,7 @@ Both tools return a `status`: `ready` (with a `download_url` that works for 10 m
 
 Both modes check the storage quota first. If `sha256` matches an asset already in the catalog, the tool returns `duplicate` with the existing asset ID and imports nothing.
 
-`update_project_album`, `delete_project_album`, `set_develop_xmp` and `import_photo` are marked destructive, so AI apps ask before running them. Read tools are marked read-only.
+`update_project_album`, `delete_project_album` and `set_develop_xmp` are marked destructive, so AI apps ask before running them. Read tools are marked read-only.
 
 ### What the Adobe Partner API v2 does not allow
 
