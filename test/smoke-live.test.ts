@@ -49,7 +49,7 @@ function createCompliantMockFetch(overrides: MockOverrides = {}): FetchFn {
       return Response.json({
         resource: `${ORIGIN}/mcp`,
         authorization_servers: [ORIGIN],
-        scopes_supported: ["lightroom"],
+        scopes_supported: ["lightroom:read"],
         resource_name: "Lightroom MCP",
       });
     }
@@ -61,6 +61,7 @@ function createCompliantMockFetch(overrides: MockOverrides = {}): FetchFn {
         authorization_endpoint: `${ORIGIN}/authorize`,
         token_endpoint: `${ORIGIN}/oauth/token`,
         registration_endpoint: `${ORIGIN}/oauth/register`,
+        scopes_supported: ["lightroom:read", "lightroom:write", "lightroom"],
         client_id_metadata_document_supported: true,
       });
     }
@@ -88,7 +89,7 @@ function createCompliantMockFetch(overrides: MockOverrides = {}): FetchFn {
         status: 401,
         headers: {
           "WWW-Authenticate":
-            `Bearer realm="OAuth", resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp", scope="lightroom"`,
+            `Bearer realm="OAuth", resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp", scope="lightroom:read"`,
         },
       });
     }
@@ -270,7 +271,7 @@ describe("scripts/smoke-live.mjs (U8)", () => {
     expect(failed).toHaveLength(1);
     expect(failed[0]!.name).toContain("401");
     expect(failed[0]!.detail).toContain("resource_metadata=");
-    expect(failed[0]!.detail).toContain('scope="lightroom"');
+    expect(failed[0]!.detail).toContain('scope="lightroom:read"');
 
     const non401 = await verify(
       ORIGIN,
@@ -280,6 +281,37 @@ describe("scripts/smoke-live.mjs (U8)", () => {
     );
     expect(non401.ok).toBe(false);
     expect(non401.checks.find((c) => c.name.includes("401"))?.detail).toContain("expected status 401");
+  });
+
+  it("fails a legacy deployment that only advertises the full-access 'lightroom' scope", async () => {
+    const report = await verify(
+      ORIGIN,
+      createCompliantMockFetch({
+        protectedResource: () =>
+          Response.json({
+            resource: `${ORIGIN}/mcp`,
+            authorization_servers: [ORIGIN],
+            scopes_supported: ["lightroom"],
+            resource_name: "Lightroom MCP",
+          }),
+        mcpUnauthPost: () =>
+          new Response("Unauthorized", {
+            status: 401,
+            headers: {
+              "WWW-Authenticate":
+                `Bearer realm="OAuth", resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp", scope="lightroom"`,
+            },
+          }),
+      }),
+    );
+
+    expect(report.ok).toBe(false);
+    const failed = report.checks.filter((c) => !c.ok);
+    expect(failed).toHaveLength(2);
+    const prm = failed.find((c) => c.name.includes("oauth-protected-resource"));
+    expect(prm?.detail).toContain('"lightroom:read"');
+    const unauth = failed.find((c) => c.name.includes("401"));
+    expect(unauth?.detail).toContain('scope="lightroom:read"');
   });
 
   it("fails when POST /mcp with Origin: null does not return 403", async () => {

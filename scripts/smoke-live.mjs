@@ -113,9 +113,13 @@ export async function verifyLiveDeployment(origin, fetchImpl = globalThis.fetch)
           `expected authorization_servers to include "${base}", got ${JSON.stringify(data.authorization_servers)}`,
         );
       }
-      if (!Array.isArray(data.scopes_supported) || !data.scopes_supported.includes("lightroom")) {
+      if (
+        !Array.isArray(data.scopes_supported) ||
+        data.scopes_supported.length !== 1 ||
+        data.scopes_supported[0] !== "lightroom:read"
+      ) {
         failures.push(
-          `expected scopes_supported to include "lightroom", got ${JSON.stringify(data.scopes_supported)}`,
+          `expected scopes_supported to equal ["lightroom:read"], got ${JSON.stringify(data.scopes_supported)}`,
         );
       }
       if (data.resource_name !== "Lightroom MCP") {
@@ -166,6 +170,15 @@ export async function verifyLiveDeployment(origin, fetchImpl = globalThis.fetch)
           `expected registration_endpoint "${base}/oauth/register", got ${JSON.stringify(data.registration_endpoint)}`,
         );
       }
+      const requiredAsScopes = ["lightroom:read", "lightroom:write", "lightroom"];
+      if (
+        !Array.isArray(data.scopes_supported) ||
+        requiredAsScopes.some((scope) => !data.scopes_supported.includes(scope))
+      ) {
+        failures.push(
+          `expected scopes_supported to include ${JSON.stringify(requiredAsScopes)}, got ${JSON.stringify(data.scopes_supported)}`,
+        );
+      }
       return failures;
     }),
   );
@@ -198,8 +211,8 @@ export async function verifyLiveDeployment(origin, fetchImpl = globalThis.fetch)
         if (!wwwAuth.includes(expectedMeta)) {
           failures.push(`WWW-Authenticate missing ${expectedMeta}: ${wwwAuth}`);
         }
-        if (!wwwAuth.includes('scope="lightroom"')) {
-          failures.push(`WWW-Authenticate missing scope="lightroom": ${wwwAuth}`);
+        if (!wwwAuth.includes('scope="lightroom:read"')) {
+          failures.push(`WWW-Authenticate missing scope="lightroom:read": ${wwwAuth}`);
         }
       }
       return failures;

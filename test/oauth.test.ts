@@ -13,16 +13,23 @@ import {
   createTokenExchangeCallback,
   handleAuthorize,
   handleCallback,
+  hasReadScope,
+  hasWriteScope,
   LIGHTROOM_ACCOUNT_URL,
+  OAUTH_SCOPE,
+  OAUTH_SCOPE_READ,
+  OAUTH_SCOPE_WRITE,
   PURGE_CURSOR_KEY,
   runScheduledPurge,
   sanitizeOAuthUserId,
   SESSION_IDLE_TTL_SECONDS,
+  SUPPORTED_OAUTH_SCOPES,
   type PurgeCapable,
 } from "../src/auth/oauth.ts";
 import {
   escapeHtml,
   HTML_CSP,
+  renderConsentPage,
   renderErrorPage,
   renderLandingPage,
 } from "../src/auth/pages.ts";
@@ -121,7 +128,8 @@ class CookieJar {
 
 const apiHandler = {
   async fetch(_req: Request, _env: Env, ctx: ExecutionContext): Promise<Response> {
-    return Response.json({ props: (ctx as ExecutionContext & { props: Props }).props });
+    const c = ctx as ExecutionContext & { props: Props; auth?: unknown };
+    return Response.json({ props: c.props, auth: c.auth });
   },
 };
 
@@ -406,7 +414,8 @@ describe("discovery and consent (AE1)", () => {
     expect(as.status).toBe(200);
     const meta = (await as.json()) as Record<string, unknown>;
     expect(meta.client_id_metadata_document_supported).toBe(true);
-    expect(meta.scopes_supported).toEqual(["lightroom"]);
+    // Authorization server catalogue: read, write and the legacy full-access alias.
+    expect(meta.scopes_supported).toEqual(["lightroom:read", "lightroom:write", "lightroom"]);
     expect(meta.authorization_endpoint).toBe(`${ORIGIN}/authorize`);
     expect(meta.token_endpoint).toBe(`${ORIGIN}/oauth/token`);
     expect(meta.registration_endpoint).toBe(`${ORIGIN}/oauth/register`);
@@ -416,7 +425,8 @@ describe("discovery and consent (AE1)", () => {
     const prm = (await pr.json()) as Record<string, unknown>;
     expect(prm.resource).toBe(`${ORIGIN}/mcp`);
     expect(prm.resource_name).toBe("Lightroom MCP");
-    expect(prm.scopes_supported).toEqual(["lightroom"]);
+    // RFC 9728 PRM advertises only the minimal baseline (MCP incremental authorization).
+    expect(prm.scopes_supported).toEqual(["lightroom:read"]);
     expect(prm.authorization_servers).toEqual([ORIGIN]);
   });
 
@@ -567,6 +577,8 @@ describe("discovery and consent (AE1)", () => {
     const loc = new URL(res.res.headers.get("Location")!);
     expect(`${loc.origin}${loc.pathname}`).toBe(httpsRedirect);
     expect(loc.searchParams.get("error")).toBe("invalid_scope");
+    expect(loc.searchParams.get("iss")).toBe(ORIGIN);
+    expect(loc.searchParams.get("error_description")).toContain("'lightroom:read', 'lightroom:write', 'lightroom'");
 
     // Custom scheme with invalid scope renders locally as 400 (no custom-scheme open redirect)
     const customRedirect = "cursor://anysphere.cursor-mcp/oauth/callback";
@@ -574,6 +586,189 @@ describe("discovery and consent (AE1)", () => {
     const customRes = await startAuthorize(h, customClient, customRedirect, "other_scope");
     expect(customRes.res.status).toBe(400);
     expect(customRes.res.headers.get("Location")).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Incremental scopes: read baseline, write step-up, legacy full-access alias
+// ---------------------------------------------------------------------------
+
+const READ_BULLET = "Read your entire Lightroom cloud catalog";
+const WRITE_BULLETS = [
+  "Create, update and delete project albums",
+  "Overwrite develop (XMP) settings",
+  "Import new photos into your catalog",
+];
+const WRITE_LIMITATION_NOTE = "does not let this app delete photos, remove photos from albums";
+const READ_ONLY_NOTE = "This is a read-only connection:";
+
+function expectReadOnlyConsent(html: string) {
+  expect(html).toContain(READ_BULLET);
+  for (const bullet of WRITE_BULLETS) expect(html).not.toContain(bullet);
+  expect(html).not.toContain(WRITE_LIMITATION_NOTE);
+  expect(html).toContain(READ_ONLY_NOTE);
+  expect(html).toContain("cannot create, modify, or delete albums, edit develop settings, or import photos");
+}
+
+function expectReadWriteConsent(html: string) {
+  expect(html).toContain(READ_BULLET);
+  for (const bullet of WRITE_BULLETS) expect(html).toContain(bullet);
+  expect(html).toContain(WRITE_LIMITATION_NOTE);
+  expect(html).not.toContain(READ_ONLY_NOTE);
+}
+
+describe("incremental scopes", () => {
+  it("exports the scope constants with the legacy alias still present", () => {
+    expect(OAUTH_SCOPE_READ).toBe("lightroom:read");
+    expect(OAUTH_SCOPE_WRITE).toBe("lightroom:write");
+    expect(OAUTH_SCOPE).toBe("lightroom");
+    expect(SUPPORTED_OAUTH_SCOPES).toEqual(["lightroom:read", "lightroom:write", "lightroom"]);
+  });
+
+  it("hasReadScope: read, write (implies read) and legacy grant read; nothing else does", () => {
+    expect(hasReadScope(["lightroom:read"])).toBe(true);
+    expect(hasReadScope(["lightroom:write"])).toBe(true);
+    expect(hasReadScope(["lightroom"])).toBe(true);
+    expect(hasReadScope(["offline_access", "lightroom:read"])).toBe(true);
+    expect(hasReadScope([])).toBe(false);
+    expect(hasReadScope(["admin", "lightroom:admin", "Lightroom:read", "lightroom:read "])).toBe(false);
+  });
+
+  it("hasWriteScope: only write and legacy grant write", () => {
+    expect(hasWriteScope(["lightroom:write"])).toBe(true);
+    expect(hasWriteScope(["lightroom"])).toBe(true);
+    expect(hasWriteScope(["lightroom:read", "lightroom:write"])).toBe(true);
+    expect(hasWriteScope(["lightroom:read"])).toBe(false);
+    expect(hasWriteScope([])).toBe(false);
+    expect(hasWriteScope(["admin", "Lightroom:write"])).toBe(false);
+  });
+
+  it("consent page for 'lightroom:read' is read-only", async () => {
+    const h = createHarness();
+    const redirectUri = "https://client.example/cb";
+    const clientId = await registerDcrClient(h, [redirectUri]);
+    const start = await startAuthorize(h, clientId, redirectUri, "lightroom:read");
+    expect(start.res.status).toBe(200);
+    expectHtmlSecurityHeaders(start.res, {
+      csp: HTML_CSP.replace("form-action 'self';", "form-action 'self' https:;"),
+    });
+    expectReadOnlyConsent(start.html);
+    expect(start.handle).not.toBe("");
+  });
+
+  it("consent page with an omitted scope defaults to read-only", async () => {
+    const h = createHarness();
+    const redirectUri = "https://client.example/cb";
+    const clientId = await registerDcrClient(h, [redirectUri]);
+    const start = await startAuthorize(h, clientId, redirectUri, null);
+    expect(start.res.status).toBe(200);
+    expectReadOnlyConsent(start.html);
+  });
+
+  it("consent page for step-up 'lightroom:read lightroom:write' discloses write capabilities", async () => {
+    const h = createHarness();
+    const redirectUri = "https://client.example/cb";
+    const clientId = await registerDcrClient(h, [redirectUri]);
+    const start = await startAuthorize(h, clientId, redirectUri, "lightroom:read lightroom:write");
+    expect(start.res.status).toBe(200);
+    expectReadWriteConsent(start.html);
+  });
+
+  it("consent page for 'lightroom:write' alone (write implies read) discloses write capabilities", async () => {
+    const h = createHarness();
+    const redirectUri = "https://client.example/cb";
+    const clientId = await registerDcrClient(h, [redirectUri]);
+    const start = await startAuthorize(h, clientId, redirectUri, "lightroom:write");
+    expect(start.res.status).toBe(200);
+    expectReadWriteConsent(start.html);
+  });
+
+  it("consent page for legacy 'lightroom' keeps full read + write disclosure", async () => {
+    const h = createHarness();
+    const redirectUri = "https://client.example/cb";
+    const clientId = await registerDcrClient(h, [redirectUri]);
+    const start = await startAuthorize(h, clientId, redirectUri, "lightroom");
+    expect(start.res.status).toBe(200);
+    expectReadWriteConsent(start.html);
+  });
+
+  it("renderConsentPage treats an empty scope list as read-only and keeps escaping and CSP", async () => {
+    const res = renderConsentPage(
+      {
+        clientId: "c1",
+        clientName: `<script>alert(1)</script>`,
+        redirectUri: "cursor://anysphere.cursor-mcp/oauth/callback",
+        redirectHost: "anysphere.cursor-mcp",
+        redirectIsLoopback: false,
+        scope: [],
+      },
+      `h"><b>`,
+      new Headers(),
+    );
+    expectHtmlSecurityHeaders(res, {
+      csp: HTML_CSP.replace("form-action 'self';", "form-action 'self' https: cursor:;"),
+    });
+    const html = await res.text();
+    expectReadOnlyConsent(html);
+    expect(html).not.toContain("<script>alert");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain(`value="h&quot;&gt;&lt;b&gt;"`);
+  });
+
+  it("read-only authorization issues a token scoped to 'lightroom:read' only", async () => {
+    const h = createHarness();
+    const accountId = randomHex32();
+    mockUpstream({ account: accountWithId(accountId) });
+    const flow = await runFlowToCallback(h, { scope: "lightroom:read" });
+    expect(flow.res.status).toBe(302);
+    const tokens = await exchangeCode(h, flow);
+    expect(tokens.scope).toBe("lightroom:read");
+    const grants = await h.env.OAUTH_PROVIDER.listUserGrants(accountId);
+    expect(grants.items[0]!.scope).toEqual(["lightroom:read"]);
+  });
+
+  it("step-up authorization 'lightroom:read lightroom:write' issues a read + write token", async () => {
+    const h = createHarness();
+    const accountId = randomHex32();
+    mockUpstream({ account: accountWithId(accountId) });
+    const flow = await runFlowToCallback(h, { scope: "lightroom:read lightroom:write" });
+    expect(flow.res.status).toBe(302);
+    const tokens = await exchangeCode(h, flow);
+    expect(tokens.scope.split(" ").sort()).toEqual(["lightroom:read", "lightroom:write"]);
+    const grants = await h.env.OAUTH_PROVIDER.listUserGrants(accountId);
+    const grantScope = grants.items[0]!.scope;
+    expect([...grantScope].sort()).toEqual(["lightroom:read", "lightroom:write"]);
+    expect(hasReadScope(grantScope)).toBe(true);
+    expect(hasWriteScope(grantScope)).toBe(true);
+
+    // The stepped-up token is accepted on the protected resource.
+    const mcp = await h.fetch("/mcp", { headers: { Authorization: `Bearer ${tokens.access_token}` } });
+    expect(mcp.status).toBe(200);
+  });
+
+  it("deduplicates repeated scopes in the issued grant", async () => {
+    const h = createHarness();
+    const accountId = randomHex32();
+    mockUpstream({ account: accountWithId(accountId) });
+    const flow = await runFlowToCallback(h, { scope: "lightroom:read lightroom:read" });
+    expect(flow.res.status).toBe(302);
+    await exchangeCode(h, flow);
+    const grants = await h.env.OAUTH_PROVIDER.listUserGrants(accountId);
+    expect(grants.items[0]!.scope).toEqual(["lightroom:read"]);
+  });
+
+  it("rejects unknown scopes, alone or mixed with supported ones", async () => {
+    const h = createHarness();
+    const redirectUri = "https://client.example/cb";
+    const clientId = await registerDcrClient(h, [redirectUri]);
+    for (const scope of ["lightroom:admin", "lightroom:read lightroom:delete", "lightroom:write openid", "LIGHTROOM:READ"]) {
+      const start = await startAuthorize(h, clientId, redirectUri, scope);
+      expect(start.res.status).toBe(302);
+      const loc = new URL(start.res.headers.get("Location")!);
+      expect(`${loc.origin}${loc.pathname}`).toBe(redirectUri);
+      expect(loc.searchParams.get("error")).toBe("invalid_scope");
+      expect(loc.searchParams.get("state")).toBe(start.state);
+    }
   });
 });
 
@@ -732,16 +927,16 @@ describe("callback", () => {
     expect(sanitizeOAuthUserId("a:b")).not.toBe(sanitizeOAuthUserId("a%3Ab"));
   });
 
-  it("normalizes an omitted scope to ['lightroom']", async () => {
+  it("normalizes an omitted scope to the minimal ['lightroom:read']", async () => {
     const h = createHarness();
     const accountId = randomHex32();
     mockUpstream({ account: accountWithId(accountId) });
     const flow = await runFlowToCallback(h, { scope: null });
     expect(flow.res.status).toBe(302);
     const tokens = await exchangeCode(h, flow);
-    expect(tokens.scope).toBe("lightroom");
+    expect(tokens.scope).toBe("lightroom:read");
     const grants = await h.env.OAUTH_PROVIDER.listUserGrants(accountId);
-    expect(grants.items[0]!.scope).toEqual(["lightroom"]);
+    expect(grants.items[0]!.scope).toEqual(["lightroom:read"]);
   });
 
   it("redirects Adobe errors to the client as access_denied without leaking Adobe's description", async () => {
@@ -1021,8 +1216,8 @@ describe("tokenExchangeCallback", () => {
     expect(opts.refreshTokenIdleTTL).toBe(30 * DAY);
     expect(opts.clientIdMetadataDocumentEnabled).toBe(true);
     expect(opts.allowPrivateUseRedirectUris).toBe(true);
-    expect(opts.scopesSupported).toEqual(["lightroom"]);
-    expect(opts.requiredScopes).toEqual(["lightroom"]);
+    expect(opts.scopesSupported).toEqual(["lightroom:read", "lightroom:write", "lightroom"]);
+    expect(opts.requiredScopes).toEqual(["lightroom:read"]);
     expect(opts.resourceMetadata).toEqual({
       resource: `${ORIGIN}/mcp`,
       resource_name: "Lightroom MCP",
@@ -1142,5 +1337,37 @@ describe("runScheduledPurge", () => {
     const summary = await runScheduledPurge(h.provider, h.env);
     expect(summary.done).toBe(true);
     expect(await h.env.OAUTH_KV.get(PURGE_CURSOR_KEY)).toBeNull();
+  });
+
+  it("materializes implied lightroom:read in write-only grants so refresh can downscope to read-only", async () => {
+    const h = createHarness();
+    const accountId = randomHex32();
+    mockUpstream({ account: accountWithId(accountId) });
+    const flow = await runFlowToCallback(h, { scope: "lightroom:write" });
+    expect(flow.res.status).toBe(302);
+    const tokens = await exchangeCode(h, flow);
+    expect(tokens.scope.split(" ").sort()).toEqual(["lightroom:read", "lightroom:write"]);
+
+    // Downscope refresh to read-only must succeed instead of failing with invalid_scope.
+    const refreshRes = await h.fetch("/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: flow.clientId,
+        refresh_token: tokens.refresh_token,
+        scope: "lightroom:read",
+      }),
+    });
+    expect(refreshRes.status).toBe(200);
+    const narrowed = (await refreshRes.json()) as { access_token: string; scope: string };
+    expect(narrowed.scope).toBe("lightroom:read");
+
+    // Verify the narrowed token carries only read scope at /mcp.
+    const mcp = await h.fetch("/mcp", { headers: { Authorization: `Bearer ${narrowed.access_token}` } });
+    expect(mcp.status).toBe(200);
+    const mcpBody = (await mcp.json()) as { auth: { scope: string[] } };
+    expect(mcpBody.auth.scope).toEqual(["lightroom:read"]);
+    expect(hasWriteScope(mcpBody.auth.scope)).toBe(false);
   });
 });

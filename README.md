@@ -13,7 +13,7 @@ Any AI app or local agent that supports remote MCP servers with OAuth can connec
 
 | Route | Purpose |
 |---|---|
-| `/mcp` | MCP endpoint. Requires an OAuth bearer token with the `lightroom` scope. |
+| `/mcp` | MCP endpoint. Requires an OAuth bearer token with `lightroom:read` (baseline) or `lightroom:write` (step-up for catalog mutations; legacy `lightroom` implies both). |
 | `/authorize` | Consent page (`GET`) and consent decision (`POST`). |
 | `/callback` | Return address for the Adobe sign-in. |
 | `/oauth/token`, `/oauth/register` | Token endpoint and Dynamic Client Registration. |
@@ -104,7 +104,7 @@ These are limits of Adobe's API. This server cannot work around them.
 
 ## Authentication and security
 
-**Sign-in.** A client discovers the server through the `.well-known` endpoints, sends the person to `/authorize`, and the person approves a consent page before signing in at Adobe. The server then checks that the Adobe account has an active Lightroom subscription or trial and that its email is allowed, stores the Adobe tokens in that account's `LrVault`, and issues the client its own MCP tokens with the single scope `lightroom`.
+**Sign-in.** A client discovers the server through the `.well-known` endpoints, sends the person to `/authorize`, and the person approves a scope-aware consent page before signing in at Adobe. The server then checks that the Adobe account has an active Lightroom subscription or trial and that its email is allowed, stores the Adobe tokens in that account's `LrVault`, and issues the client its own MCP tokens (`lightroom:read` by default, stepping up to `lightroom:write` when invoking catalog-mutating tools, with legacy `lightroom` accepted for full read+write compatibility).
 
 **Client identification.** Discovery advertises `client_id_metadata_document_supported: true`. A client whose ID is an HTTPS URL to a Client ID Metadata Document (CIMD) is shown on the consent page by its verified domain. Clients without CIMD can register themselves through Dynamic Client Registration at `/oauth/register` and are shown as unverified. The Worker runs with the `global_fetch_strictly_public` compatibility flag, so the fetches it makes for metadata documents and for `import_photo` source URLs can only reach public addresses.
 

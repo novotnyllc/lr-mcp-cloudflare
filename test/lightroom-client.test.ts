@@ -8,6 +8,7 @@ import {
   LightroomClient,
   parseLrJson,
   resolveLrHref,
+  type ProgressUpdate,
 } from "../src/lightroom/client.ts";
 import {
   AdobeReauthRequiredError,
@@ -115,6 +116,14 @@ function accountResponse(remaining = 1_000_000): Response {
   }));
 }
 
+function abortableFetch({ init }: RequestCall): Promise<Response> {
+  return new Promise((_, reject) => {
+    const signal = init?.signal;
+    if (!signal) throw new Error("Expected a fetch signal");
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+}
+
 describe("Lightroom transport", () => {
   it.each(["", "while(1){}\n", "  \twhile ( 1 ) { }\r\n", "\nwhile\n(\t1 )\t{\n}\t"])(
     "parses the Adobe JSON prefix variant %j",
@@ -183,6 +192,57 @@ describe("Lightroom transport", () => {
     expect(requests).toHaveLength(4);
     expect(sleepImpl.mock.calls.map(([delay]) => delay)).toEqual([expect.any(Number), 2_000, 10_000]);
     expect(sleepImpl.mock.calls[0]?.[0]).toBeGreaterThanOrEqual(0);
+  });
+
+  it("binds a signal without changing the original client and rejects pre-aborted requests before fetching", async () => {
+    const { client, requests, vault } = fixture(() => accountResponse());
+    const reason = new DOMException("Stopped", "AbortError");
+    const bound = client.withSignal(AbortSignal.abort(reason));
+
+    expect(client.withSignal()).toBe(client);
+    expect(bound).not.toBe(client);
+    await expect(bound.getAccount()).rejects.toBe(reason);
+    expect(vault.getAccessToken).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(0);
+    await expect(client.getAccount()).resolves.toMatchObject({ id: accountId });
+  });
+
+  it.each(["default", "per-call"] as const)("aborts an in-flight readiness fetch using the %s signal", async (source) => {
+    const defaultController = new AbortController();
+    const perCallController = new AbortController();
+    const reason = new DOMException("Stopped", "AbortError");
+    const { client } = fixture((request) => {
+      const response = abortableFetch(request);
+      (source === "default" ? defaultController : perCallController).abort(reason);
+      return response;
+    }, { signal: defaultController.signal });
+    await expect(client.probeReady(`${assetPath}/renditions/fullsize`, perCallController.signal)).rejects.toBe(reason);
+  });
+
+  it.each(["network failure", "Retry-After"] as const)("clears the retry backoff timer on abort after %s", async (failure) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const controller = new AbortController();
+      const { client, requests } = fixture(() => {
+        if (failure === "network failure") throw new TypeError("Connection closed");
+        return mockAdobeErrorResponse(503, { headers: { "Retry-After": "10" } });
+      }, { signal: controller.signal, sleepImpl: undefined });
+      const rejected = vi.fn();
+      void client.getAccount().catch(rejected);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requests).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(1);
+      const reason = new DOMException("Stopped", "AbortError");
+      controller.abort(reason);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rejected).toHaveBeenCalledExactlyOnceWith(reason);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(requests).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("limits retry attempts and sanitizes Adobe error messages", async () => {
@@ -504,6 +564,24 @@ describe("Lightroom projects and albums", () => {
 });
 
 describe("Lightroom photo and preset reads", () => {
+  it("reports each fetched asset page even when the first progress callback throws", async () => {
+    const { client, requests } = fixture(({ url }) => lrJsonResponse(url.searchParams.has("page")
+      ? mockAdobePage([mockAdobeAsset({ id: assetId2 })])
+      : mockAdobePage([mockAdobeAsset()], { nextHref: "assets?page=2" })));
+    const report = vi.fn((update: ProgressUpdate) => {
+      if (update.progress === 1) throw new Error("Progress sink closed");
+    });
+    const pageCounts: number[] = [];
+    const result = await client.listAssets({ onProgress: update => {
+      pageCounts.push(requests.length);
+      report(update);
+    } });
+
+    expect(result.items.map(({ id }) => id)).toEqual([assetId1, assetId2]);
+    expect(pageCounts).toEqual([1, 2]);
+    expect(report.mock.calls.map(([update]) => update.progress)).toEqual([1, 2]);
+  });
+
   it("resumes within a page using the last examined ID, then advances at a page boundary", async () => {
     const ids = Array.from({ length: 8 }, (_, index) => hexId(index + 1));
     const photos = ids.map((id, index) => mockAdobeAsset({
@@ -851,6 +929,112 @@ describe("Lightroom export readiness and generation", () => {
     expect(requests[0].headers.get("X-Generate-Renditions")).toBe(kind);
   });
 
+  it.each(["default", "per-call"] as const)("clears the export poll sleep and timeout using the %s signal", async (source) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const defaultController = new AbortController();
+      const perCallController = new AbortController();
+      const { client, requests } = fixture(() => new Response(null, { status: 202 }), {
+        signal: defaultController.signal,
+        pollDelayMs: 10_000,
+        sleepImpl: undefined,
+      });
+      const rejected = vi.fn();
+      void client.requestExport(assetId1, "fullsize", { signal: perCallController.signal }).catch(rejected);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requests.map(({ method }) => method)).toEqual(["POST", "GET"]);
+      expect(vi.getTimerCount()).toBe(2);
+      const reason = new DOMException("Stopped", "AbortError");
+      (source === "default" ? defaultController : perCallController).abort(reason);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rejected).toHaveBeenCalledExactlyOnceWith(reason);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(requests.map(({ method }) => method)).toEqual(["POST", "GET"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns the pending export at the internal deadline and clears the outstanding poll sleep", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { client, requests } = fixture(() => new Response(null, { status: 202 }), {
+        pollDelayMs: 6_000,
+        sleepImpl: undefined,
+      });
+      const result = client.requestExport(assetId1, "fullsize");
+
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(requests.map(({ method }) => method)).toEqual(["POST", "GET", "GET"]);
+      expect(vi.getTimerCount()).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(4_000);
+      await expect(result).resolves.toMatchObject({ status: "pending", targetPath: `${assetPath}/renditions/fullsize` });
+      expect(vi.getTimerCount()).toBe(0);
+      expect(requests.map(({ method }) => method)).toEqual(["POST", "GET", "GET"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports export polling and readiness even when a reporter rejects", async () => {
+    const { client, requests } = fixture(() => new Response(null, { status: requests.length < 3 ? 202 : 200 }), {
+      maxPolls: 3,
+    });
+    const onProgress = vi.fn(async (update: ProgressUpdate) => {
+      if (update.progress === 1) throw new Error("Progress sink closed");
+      // A stalled delivery must not delay the next probe or the result.
+      await new Promise<void>(() => {});
+    });
+
+    await expect(client.requestExport(assetId1, "fullsize", { onProgress })).resolves.toMatchObject({ status: "ready" });
+    const updates = onProgress.mock.calls.map(([update]) => update);
+    expect(updates).toEqual([
+      { progress: 1, total: 4, message: expect.any(String) },
+      { progress: 2, total: 4, message: expect.any(String) },
+      { progress: 4, total: 4, message: expect.stringMatching(/ready/i) },
+    ]);
+    // Verify strictly increasing progress values (MCP progress contract).
+    for (let i = 1; i < updates.length; i++) {
+      expect(updates[i].progress).toBeGreaterThan(updates[i - 1].progress);
+    }
+  });
+
+  it("rejects pollExport immediately on caller abort even while probeReady is blocked on vault RPC", async () => {
+    const controller = new AbortController();
+    let getAccessCalls = 0;
+    const blockingVault = {
+      async getAccessToken() {
+        getAccessCalls += 1;
+        if (getAccessCalls >= 2) {
+          // Hang during readiness probe's vault token lookup.
+          return await new Promise<string>(() => {});
+        }
+        return "tok-1";
+      },
+      async getCachedValue() { return { id: catalogId }; },
+      async setCachedValue() {},
+      async invalidateCache() {},
+    } as unknown as ConstructorParameters<typeof LightroomClient>[0]["vault"];
+
+    const client = new LightroomClient({
+      env: testEnv,
+      vault: blockingVault,
+      accountId: TEST_IDS.accountId,
+      maxPolls: 3,
+      pollDelayMs: 5,
+      fetchImpl: async () => new Response(null, { status: 202 }),
+      signal: controller.signal,
+    });
+
+    const pending = client.requestExport(assetId1, "fullsize");
+    await new Promise((r) => setTimeout(r, 15));
+    controller.abort(new DOMException("caller gone", "AbortError"));
+    await expect(pending).rejects.toThrow(/caller gone|abort/i);
+  });
+
   it("starts C2PA export with the requested settings and resolves the Location", async () => {
     const exportId = "job_1.abc";
     const targetPath = `${assetPath}/exports/${exportId}`;
@@ -977,6 +1161,21 @@ function mediaResponse(body: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array
 }
 
 describe("Lightroom remote photo import", () => {
+  it("aborts a direct source fetch with the client signal before creating an asset", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("Stopped", "AbortError");
+    const { client, requests } = fixture((request) => {
+      if (request.url.pathname === "/v2/account") return accountResponse();
+      const response = abortableFetch(request);
+      controller.abort(reason);
+      return response;
+    });
+
+    await expect(client.withSignal(controller.signal).importFromSourceUrl(importInput, testEnv.PUBLIC_ORIGIN))
+      .rejects.toBe(reason);
+    expect(requests.map(({ url }) => url.href)).toEqual([`${LIGHTROOM_API_ORIGIN}/v2/account`, srcUrl]);
+  });
+
   it("checks quota before contacting the source or creating a record", async () => {
     const { client, requests } = fixture((request) => request.url.pathname === "/v2/account"
       ? accountResponse(0)
@@ -1234,4 +1433,42 @@ describe("Lightroom remote photo import", () => {
       expect(requests.at(-1)?.url.pathname).toBe(`${albumPath}/assets`);
     },
   );
+
+  it("finishes committed master upload even if caller disconnects after asset metadata creation", async () => {
+    const controller = new AbortController();
+    const bytes = new Uint8Array([10, 20, 30, 40, 50, 60]);
+    const expectedSha = await sha256Hex(bytes);
+    let createdId: string | undefined;
+    let masterPuts = 0;
+    const { client } = fixture(async (request) => {
+      if (request.url.pathname === "/v2/account") return accountResponse();
+      if (request.url.href === srcUrl) return mediaResponse(bytes, "image/jpeg");
+      if (request.url.pathname === `${catalogPath}/assets`) return lrJsonResponse(mockAdobePage([]));
+      if (request.method === "PUT" && request.url.pathname.endsWith("/master")) {
+        masterPuts += 1;
+        return new Response(null, { status: 201 });
+      }
+      if (request.method === "PUT") {
+        createdId = request.url.pathname.split("/").at(-1);
+        // Caller disconnects right as Adobe commits the irreversible asset record.
+        controller.abort(new DOMException("client disconnected", "AbortError"));
+        return new Response(null, { status: 201 });
+      }
+      return new Response("unexpected", { status: 404 });
+    }, { chunkThreshold: 3, chunkSize: 3 });
+
+    const bound = client.withSignal(controller.signal);
+    const result = await bound.importFromSourceUrl(
+      { ...importInput, filename: "committed.jpg", maxBytes: bytes.length },
+      testEnv.PUBLIC_ORIGIN,
+    );
+    expect(createdId).toMatch(/^[a-f0-9]{32}$/);
+    expect(result).toMatchObject({
+      status: "imported",
+      assetId: createdId,
+      sha256: expectedSha,
+      bytesUploaded: bytes.length,
+    });
+    expect(masterPuts).toBe(2);
+  });
 });

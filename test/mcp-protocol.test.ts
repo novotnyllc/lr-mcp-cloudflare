@@ -1,4 +1,9 @@
 import { env, SELF } from "cloudflare:test";
+import {
+  CLIENT_CAPABILITIES_META_KEY,
+  PROTOCOL_VERSION_META_KEY,
+  SERVER_INFO_META_KEY,
+} from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   SERVER_DESCRIPTION,
@@ -6,7 +11,11 @@ import {
   TOOL_NAMES,
   TOOL_PREFIX,
 } from "../src/mcp/metadata.ts";
-import { handleMcpRequest, MAX_MCP_REQUEST_BODY_BYTES } from "../src/mcp/server.ts";
+import {
+  handleMcpRequest,
+  MAX_MCP_REQUEST_BODY_BYTES,
+  SERVER_CACHE_HINTS,
+} from "../src/mcp/server.ts";
 import { openToken } from "../src/crypto/hmac.ts";
 import { MAX_VIEW_BASE64_BYTES } from "../src/mcp/tools/exports.ts";
 import {
@@ -58,12 +67,40 @@ function uniqueAccountId(): string {
   return `a00000000000000000000000${String(accountCounter).padStart(8, "0")}`;
 }
 
-function makeCtx(props: Props): ExecutionContext & { props: Props } {
+function makeCtx(
+  props: Props,
+  auth?: {
+    token: string;
+    audience: string;
+    scope: string[];
+    clientId: string;
+    expiresAt?: number;
+  },
+): ExecutionContext & {
+  props: Props;
+  auth?: {
+    token: string;
+    audience: string;
+    scope: string[];
+    clientId: string;
+    expiresAt?: number;
+  };
+} {
   return {
     props,
+    ...(auth ? { auth } : {}),
     waitUntil() {},
     passThroughOnException() {},
-  } as unknown as ExecutionContext & { props: Props };
+  } as unknown as ExecutionContext & {
+    props: Props;
+    auth?: {
+      token: string;
+      audience: string;
+      scope: string[];
+      clientId: string;
+      expiresAt?: number;
+    };
+  };
 }
 
 async function seedVault(
@@ -101,6 +138,7 @@ function mcpRequest(
     host?: string;
     origin?: string | null;
     accept?: string;
+    signal?: AbortSignal;
   } = {},
 ): Request {
   const headers = new Headers({
@@ -116,7 +154,70 @@ function mcpRequest(
     method: "POST",
     headers,
     body: JSON.stringify(body),
+    ...(opts.signal ? { signal: opts.signal } : {}),
   });
+}
+
+function mcp2026Request(
+  method: string,
+  params: Record<string, unknown> = {},
+  opts: {
+    id?: number | string;
+    clientCapabilities?: Record<string, unknown>;
+    progressToken?: string | number;
+    requestState?: string;
+    inputResponses?: Record<string, unknown>;
+    origin?: string | null;
+    accept?: string;
+    signal?: AbortSignal;
+  } = {},
+): Request {
+  const meta: Record<string, unknown> = {
+    [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+    [CLIENT_CAPABILITIES_META_KEY]: opts.clientCapabilities ?? {},
+    ...(opts.progressToken !== undefined ? { progressToken: opts.progressToken } : {}),
+  };
+  const fullParams: Record<string, unknown> = {
+    ...params,
+    _meta: meta,
+    ...(opts.requestState !== undefined ? { requestState: opts.requestState } : {}),
+    ...(opts.inputResponses !== undefined ? { inputResponses: opts.inputResponses } : {}),
+  };
+  const headers: Record<string, string> = {
+    "MCP-Protocol-Version": "2026-07-28",
+    "Mcp-Method": method,
+  };
+  if (method === "tools/call" && typeof params.name === "string") {
+    headers["Mcp-Name"] = params.name;
+  }
+  return mcpRequest(
+    {
+      jsonrpc: "2.0",
+      id: opts.id ?? 1,
+      method,
+      params: fullParams,
+    },
+    {
+      headers,
+      origin: opts.origin,
+      accept: opts.accept,
+      signal: opts.signal,
+    },
+  );
+}
+
+async function parseSseMessages(res: Response): Promise<Array<Record<string, unknown>>> {
+  const text = await res.text();
+  const messages: Array<Record<string, unknown>> = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("data:")) {
+      const payload = line.slice(5).trim();
+      if (payload) {
+        messages.push(JSON.parse(payload) as Record<string, unknown>);
+      }
+    }
+  }
+  return messages;
 }
 
 async function parseJsonRpcResponse(res: Response): Promise<{
@@ -848,7 +949,7 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       expect(wwwAuth).toContain('Bearer realm="OAuth"');
       expect(wwwAuth).toContain('error="invalid_token"');
       expect(wwwAuth).toContain(`resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"`);
-      expect(wwwAuth).toContain('scope="lightroom"');
+      expect(wwwAuth).toContain('scope="lightroom:read"');
       expect(res.headers.get("Access-Control-Expose-Headers")).toContain("WWW-Authenticate");
       const body = (await res.json()) as { error: string };
       expect(body.error).toBe("invalid_token");
@@ -879,7 +980,7 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       expect(res.headers.get("Content-Type")).toContain("application/json");
       const wwwAuth = res.headers.get("WWW-Authenticate") ?? "";
       expect(wwwAuth).toContain(`resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"`);
-      expect(wwwAuth).toContain('scope="lightroom"');
+      expect(wwwAuth).toContain('scope="lightroom:read"');
       expect(res.headers.get("Access-Control-Expose-Headers")).toContain("WWW-Authenticate");
     });
   });
@@ -900,7 +1001,7 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
     };
     expect(prmJson.resource).toBe(`${PUBLIC_ORIGIN}/mcp`);
     expect(prmJson.resource_name).toBe("Lightroom MCP");
-    expect(prmJson.scopes_supported).toEqual(["lightroom"]);
+    expect(prmJson.scopes_supported).toEqual(["lightroom:read"]);
 
     const unauth = await SELF.fetch(`${PUBLIC_ORIGIN}/mcp`, {
       method: "POST",
@@ -934,22 +1035,39 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
         grantCreatedAt: Math.floor(Date.now() / 1000),
       };
 
-      // Missing lightroom scope in ctx.auth -> 403 insufficient_scope
-      const wrongScopeCtx = {
-        ...makeCtx(props),
-        auth: {
-          token: "tok",
-          audience: `${PUBLIC_ORIGIN}/mcp`,
-          scope: ["other"],
-        },
-      };
+      // Missing lightroom:read scope in ctx.auth -> 403 insufficient_scope
+      const wrongScopeCtx = makeCtx(props, {
+        token: "tok",
+        clientId: "test-client",
+        audience: `${PUBLIC_ORIGIN}/mcp`,
+        scope: ["other"],
+      });
       const scopeRes = await handleMcpRequest(
         mcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
         testEnv,
         wrongScopeCtx,
       );
       expect(scopeRes.status).toBe(403);
-      expect(scopeRes.headers.get("WWW-Authenticate")).toContain('error="insufficient_scope"');
+      const scopeWwwAuth = scopeRes.headers.get("WWW-Authenticate") ?? "";
+      expect(scopeWwwAuth).toContain('error="insufficient_scope"');
+      expect(scopeWwwAuth).toContain('scope="lightroom:read"');
+      expect(scopeWwwAuth).toContain(
+        `resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
+      );
+
+      // Legacy full-access `lightroom` scope still passes baseline read gate
+      const legacyScopeCtx = makeCtx(props, {
+        token: "tok-legacy",
+        clientId: "test-client",
+        audience: `${PUBLIC_ORIGIN}/mcp`,
+        scope: ["lightroom"],
+      });
+      const legacyScopeRes = await handleMcpRequest(
+        mcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        testEnv,
+        legacyScopeCtx,
+      );
+      expect(legacyScopeRes.status).toBe(200);
 
       // Declared Content-Length > 4 MiB -> 413
       const declaredTooLarge = new Request(`${PUBLIC_ORIGIN}/mcp`, {
@@ -1191,6 +1309,938 @@ describe("MCP protocol, metadata, 19-tool surface, and 401 escape (U6)", () => {
       );
       expect(opened.ok).toBe(true);
       if (opened.ok) expect(opened.payload.filename).toBe("SunsetPrint.jpg");
+    });
+  });
+
+  describe("MCP 2026-07-28 protocol upgrades (cacheHints, progress SSE, AbortSignal, scopeChallenge, inputRequired)", () => {
+    it("emits SEP-2549 cacheHints on server/discover and tools/list over 2026-07-28", async () => {
+      const accountId = uniqueAccountId();
+      const props: Props = {
+        accountId,
+        email: "alice@example.com",
+        grantCreatedAt: Math.floor(Date.now() / 1000),
+      };
+
+      const discoverRes = await handleMcpRequest(
+        mcp2026Request("server/discover"),
+        testEnv,
+        makeCtx(props),
+      );
+      expect(discoverRes.status).toBe(200);
+      expect(discoverRes.headers.get("content-type")).toContain("application/json");
+      const discoverBody = await parseJsonRpcResponse(discoverRes);
+      const discoverResult = discoverBody.result as {
+        resultType: string;
+        ttlMs?: number;
+        cacheScope?: string;
+        _meta?: Record<string, unknown>;
+      };
+      expect(discoverResult.resultType).toBe("complete");
+      expect(discoverResult.ttlMs).toBe(SERVER_CACHE_HINTS["server/discover"].ttlMs);
+      expect(discoverResult.cacheScope).toBe(SERVER_CACHE_HINTS["server/discover"].cacheScope);
+      const serverInfo = discoverResult._meta?.[SERVER_INFO_META_KEY] as { name: string } | undefined;
+      expect(serverInfo?.name).toBe("lightroom");
+
+      const listRes = await handleMcpRequest(
+        mcp2026Request("tools/list"),
+        testEnv,
+        makeCtx(props),
+      );
+      expect(listRes.status).toBe(200);
+      expect(listRes.headers.get("content-type")).toContain("application/json");
+      const listBody = await parseJsonRpcResponse(listRes);
+      const listResult = listBody.result as {
+        resultType: string;
+        ttlMs?: number;
+        cacheScope?: string;
+        tools: Array<{ name: string }>;
+      };
+      expect(listResult.resultType).toBe("complete");
+      expect(listResult.ttlMs).toBe(300_000);
+      expect(listResult.cacheScope).toBe("private");
+      expect(listResult.tools).toHaveLength(19);
+    });
+
+    it("returns application/json on 2026-07-28 tools/call and preserves reactive 401 escape", async () => {
+      const accountId = uniqueAccountId();
+      await seedVault(accountId);
+      const props: Props = {
+        accountId,
+        email: "alice@example.com",
+        grantCreatedAt: Math.floor(Date.now() / 1000),
+      };
+
+      let revoked = false;
+      mockFetch((url) => {
+        if (url.origin === LIGHTROOM_API_ORIGIN && url.pathname === "/v2/account") {
+          if (revoked) return new Response("Unauthorized", { status: 401 });
+          return lrJsonResponse(mockAdobeAccount({ id: accountId, email: "alice@example.com" }));
+        }
+        if (url.origin === ADOBE_IMS_ORIGIN && url.pathname === "/ims/token/v3") {
+          return Response.json(
+            { error: "invalid_grant", error_description: "Refresh token revoked" },
+            { status: 400 },
+          );
+        }
+        return new Response("unexpected", { status: 404 });
+      });
+
+      const okRes = await handleMcpRequest(
+        mcp2026Request("tools/call", { name: "get_account", arguments: {} }),
+        testEnv,
+        makeCtx(props),
+      );
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers.get("content-type")).toContain("application/json");
+      const okRpc = await parseJsonRpcResponse(okRes);
+      const okResult = okRpc.result as {
+        resultType: string;
+        structuredContent: { account: { id: string } };
+      };
+      expect(okResult.resultType).toBe("complete");
+      expect(okResult.structuredContent.account.id).toBe(accountId);
+
+      // Reactive 401 -> invalid_grant escapes as HTTP 401 JSON with lightroom:read scope
+      revoked = true;
+      const reauthRes = await handleMcpRequest(
+        mcp2026Request("tools/call", { name: "get_account", arguments: {} }),
+        testEnv,
+        makeCtx(props),
+      );
+      expect(reauthRes.status).toBe(401);
+      expect(reauthRes.headers.get("content-type")).toContain("application/json");
+      const wwwAuth = reauthRes.headers.get("WWW-Authenticate") ?? "";
+      expect(wwwAuth).toContain('error="invalid_token"');
+      expect(wwwAuth).toContain('scope="lightroom:read"');
+      expect(wwwAuth).toContain(
+        `resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
+      );
+    });
+
+    it("streams notifications/progress over SSE on 2026-07-28 when progressToken is set and stays JSON when omitted", async () => {
+      const accountId = uniqueAccountId();
+      await seedVault(accountId);
+      const props: Props = {
+        accountId,
+        email: "alice@example.com",
+        grantCreatedAt: Math.floor(Date.now() / 1000),
+      };
+
+      const tinyJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+      mockFetch((url, init, req) => {
+        const method = (init?.method ?? req.method).toUpperCase();
+        if (url.pathname === "/v2/catalog") return lrJsonResponse(mockAdobeCatalog());
+        if (url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets` && method === "GET") {
+          const assetIdsParam = url.searchParams.get("asset_ids");
+          if (assetIdsParam) {
+            return lrJsonResponse(
+              mockAdobePage([
+                mockAdobeAsset({ id: TEST_IDS.assetId1 }),
+                mockAdobeAsset({ id: TEST_IDS.assetId2 }),
+              ]),
+            );
+          }
+          const page2 = url.searchParams.get("captured_after") === "2026-01-02T00:00:00";
+          if (!page2) {
+            return lrJsonResponse(
+              mockAdobePage([mockAdobeAsset({ id: TEST_IDS.assetId1 })], {
+                prevHref: "assets?captured_after=2026-01-02T00:00:00",
+              }),
+            );
+          }
+          return lrJsonResponse(mockAdobePage([mockAdobeAsset({ id: TEST_IDS.assetId2 })]));
+        }
+        if (url.pathname.includes("/renditions/640") && method === "GET") {
+          return new Response(tinyJpeg.slice(), {
+            status: 200,
+            headers: { "Content-Type": "image/jpeg" },
+          });
+        }
+        if (
+          url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/exports` &&
+          method === "POST"
+        ) {
+          return lrJsonResponse({ id: "exp-prog-1" }, 202);
+        }
+        if (
+          url.pathname ===
+            `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/exports/exp-prog-1` &&
+          method === "GET"
+        ) {
+          return new Response(tinyJpeg.slice(), {
+            status: 200,
+            headers: { "Content-Type": "image/jpeg" },
+          });
+        }
+        return new Response(`Unhandled: ${method} ${url.href}`, { status: 404 });
+      });
+
+      // 1. list_photos WITHOUT progressToken -> plain application/json
+      const listJsonRes = await handleMcpRequest(
+        mcp2026Request("tools/call", { name: "list_photos", arguments: { limit: 10 } }),
+        testEnv,
+        makeCtx(props),
+      );
+      expect(listJsonRes.status).toBe(200);
+      expect(listJsonRes.headers.get("content-type")).toContain("application/json");
+
+      // 2. list_photos WITH progressToken -> text/event-stream with notifications/progress + final result
+      const listSseRes = await handleMcpRequest(
+        mcp2026Request(
+          "tools/call",
+          { name: "list_photos", arguments: { limit: 10 } },
+          { progressToken: "prog-list-1" },
+        ),
+        testEnv,
+        makeCtx(props),
+      );
+      expect(listSseRes.status).toBe(200);
+      expect(listSseRes.headers.get("content-type")).toContain("text/event-stream");
+      const listEvents = await parseSseMessages(listSseRes);
+      const listProgress = listEvents.filter((m) => m.method === "notifications/progress");
+      expect(listProgress.length).toBeGreaterThanOrEqual(2);
+      expect((listProgress[0].params as { progressToken: string; progress: number }).progressToken).toBe("prog-list-1");
+      expect((listProgress[0].params as { progress: number }).progress).toBe(1);
+      expect((listProgress[1].params as { progress: number }).progress).toBe(2);
+      const listFinal = listEvents.find((m) => "result" in m);
+      expect((listFinal?.result as { structuredContent: { total_returned: number } }).structuredContent.total_returned).toBe(2);
+
+      // 3. get_photos (>1 asset) WITH progressToken -> streams progress
+      const batchSseRes = await handleMcpRequest(
+        mcp2026Request(
+          "tools/call",
+          { name: "get_photos", arguments: { asset_ids: [TEST_IDS.assetId1, TEST_IDS.assetId2] } },
+          { progressToken: "prog-batch-1" },
+        ),
+        testEnv,
+        makeCtx(props),
+      );
+      expect(batchSseRes.status).toBe(200);
+      expect(batchSseRes.headers.get("content-type")).toContain("text/event-stream");
+      const batchEvents = await parseSseMessages(batchSseRes);
+      const batchProgress = batchEvents.filter((m) => m.method === "notifications/progress");
+      expect(batchProgress.length).toBeGreaterThanOrEqual(1);
+      expect((batchProgress[batchProgress.length - 1].params as { progress: number; total: number })).toMatchObject({
+        progressToken: "prog-batch-1",
+        progress: 2,
+        total: 2,
+      });
+
+      // 4. view_photos WITH progressToken -> streams per-slot progress up to total
+      const viewSseRes = await handleMcpRequest(
+        mcp2026Request(
+          "tools/call",
+          { name: "view_photos", arguments: { asset_ids: [TEST_IDS.assetId1, TEST_IDS.assetId2], size: "640" } },
+          { progressToken: "prog-view-1" },
+        ),
+        testEnv,
+        makeCtx(props),
+      );
+      expect(viewSseRes.status).toBe(200);
+      expect(viewSseRes.headers.get("content-type")).toContain("text/event-stream");
+      const viewEvents = await parseSseMessages(viewSseRes);
+      const viewProgress = viewEvents.filter((m) => m.method === "notifications/progress");
+      expect(viewProgress).toHaveLength(2);
+      expect(viewProgress.map((e) => (e.params as { progress: number }).progress)).toEqual([1, 2]);
+      expect((viewProgress[1].params as { total: number }).total).toBe(2);
+
+      // 5. request_export WITH progressToken -> streams readiness progress; WITHOUT -> JSON
+      const expJsonRes = await handleMcpRequest(
+        mcp2026Request("tools/call", {
+          name: "request_export",
+          arguments: { asset_id: TEST_IDS.assetId1, kind: "c2pa_export" },
+        }),
+        testEnv,
+        makeCtx(props),
+      );
+      expect(expJsonRes.status).toBe(200);
+      expect(expJsonRes.headers.get("content-type")).toContain("application/json");
+
+      const expSseRes = await handleMcpRequest(
+        mcp2026Request(
+          "tools/call",
+          {
+            name: "request_export",
+            arguments: { asset_id: TEST_IDS.assetId1, kind: "c2pa_export" },
+          },
+          { progressToken: "prog-exp-1" },
+        ),
+        testEnv,
+        makeCtx(props),
+      );
+      expect(expSseRes.status).toBe(200);
+      expect(expSseRes.headers.get("content-type")).toContain("text/event-stream");
+      const expEvents = await parseSseMessages(expSseRes);
+      const expProgress = expEvents.filter((m) => m.method === "notifications/progress");
+      expect(expProgress.length).toBeGreaterThanOrEqual(2);
+      expect((expProgress[0].params as { progressToken: string }).progressToken).toBe("prog-exp-1");
+    });
+
+    it("propagates client AbortSignal cancellation to in-flight Adobe fetches and stops view_photos queue", async () => {
+      const accountId = uniqueAccountId();
+      await seedVault(accountId);
+      const props: Props = {
+        accountId,
+        email: "alice@example.com",
+        grantCreatedAt: Math.floor(Date.now() / 1000),
+      };
+
+      const controller = new AbortController();
+      const observedSignals: AbortSignal[] = [];
+      let renditionCalls = 0;
+
+      mockFetch(async (url, init, req) => {
+        if (url.pathname === "/v2/catalog") return lrJsonResponse(mockAdobeCatalog());
+        renditionCalls += 1;
+        const sig = init?.signal ?? req.signal;
+        if (sig) observedSignals.push(sig);
+        return await new Promise<Response>((_resolve, reject) => {
+          if (sig?.aborted) {
+            reject(new DOMException("Aborted", "AbortError"));
+            return;
+          }
+          sig?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+          if (renditionCalls === 1) {
+            queueMicrotask(() => controller.abort(new DOMException("Client disconnected", "AbortError")));
+          }
+        });
+      });
+
+      const ids = Array.from({ length: 8 }, (_, i) => `3333333333333333333333333333330${i + 1}`);
+      const res = await handleMcpRequest(
+        mcp2026Request(
+          "tools/call",
+          { name: "view_photos", arguments: { asset_ids: ids, size: "640" } },
+          { signal: controller.signal },
+        ),
+        testEnv,
+        makeCtx(props),
+      );
+
+      expect(res.status).toBe(499);
+      expect(observedSignals.length).toBeGreaterThan(0);
+      expect(observedSignals.every((s) => s.aborted)).toBe(true);
+      // Stopped spawning remaining queued fetches (8 requested, bounded concurrency <= 4)
+      expect(renditionCalls).toBeLessThanOrEqual(4);
+    });
+
+    it("enforces incremental OAuth scopeChallenge across all 7 write tools in both 2026-07-28 and 2025 eras", async () => {
+      const accountId = uniqueAccountId();
+      await seedVault(accountId);
+      const props: Props = {
+        accountId,
+        email: "alice@example.com",
+        grantCreatedAt: Math.floor(Date.now() / 1000),
+      };
+
+      let adobeCalls = 0;
+      mockFetch((url, init, req) => {
+        adobeCalls += 1;
+        const method = (init?.method ?? req.method).toUpperCase();
+        if (url.pathname === "/v2/account") {
+          return lrJsonResponse(mockAdobeAccount({ id: accountId, email: "alice@example.com" }));
+        }
+        if (url.pathname === "/v2/catalog") return lrJsonResponse(mockAdobeCatalog());
+        if (
+          url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/renditions` &&
+          method === "POST"
+        ) {
+          return new Response(null, { status: 202 });
+        }
+        if (
+          url.pathname === `/v2/catalogs/${TEST_IDS.catalogId}/assets/${TEST_IDS.assetId1}/renditions/2560` &&
+          method === "GET"
+        ) {
+          return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+            status: 200,
+            headers: { "Content-Type": "image/jpeg" },
+          });
+        }
+        if (/^\/v2\/catalogs\/[a-f0-9]{32}\/albums\/[a-f0-9]{32}$/.test(url.pathname) && method === "DELETE") {
+          return new Response(null, { status: 204 });
+        }
+        return new Response(`Unhandled: ${method} ${url.href}`, { status: 404 });
+      });
+
+      const readOnlyCtx = makeCtx(props, {
+        token: "tok-read-only",
+        clientId: "test-client",
+        audience: `${PUBLIC_ORIGIN}/mcp`,
+        scope: ["lightroom:read"],
+      });
+      const writeCtx = makeCtx(props, {
+        token: "tok-write",
+        clientId: "test-client",
+        audience: `${PUBLIC_ORIGIN}/mcp`,
+        scope: ["lightroom:read", "lightroom:write"],
+      });
+      const legacyCtx = makeCtx(props, {
+        token: "tok-legacy",
+        clientId: "test-client",
+        audience: `${PUBLIC_ORIGIN}/mcp`,
+        scope: ["lightroom"],
+      });
+
+      // Read-only token succeeds on read tools and request_export
+      const readRes = await handleMcpRequest(
+        mcp2026Request("tools/call", { name: "get_account", arguments: {} }),
+        testEnv,
+        readOnlyCtx,
+      );
+      expect(readRes.status).toBe(200);
+
+      const exportRes = await handleMcpRequest(
+        mcp2026Request("tools/call", {
+          name: "request_export",
+          arguments: { asset_id: TEST_IDS.assetId1, kind: "2560" },
+        }),
+        testEnv,
+        readOnlyCtx,
+      );
+      expect(exportRes.status).toBe(200);
+
+      // All 7 write tools return 403 insufficient_scope with step-up scope + resource_metadata in BOTH eras
+      const writeCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [
+        { name: "create_project_set", arguments: { name: "Folder" } },
+        { name: "create_project_album", arguments: { name: "Album" } },
+        { name: "update_project_album", arguments: { album_id: TEST_IDS.projectAlbumId, name: "Renamed" } },
+        { name: "add_photos_to_project_album", arguments: { album_id: TEST_IDS.projectAlbumId, asset_ids: [TEST_IDS.assetId1] } },
+        { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+        { name: "set_develop_xmp", arguments: { asset_id: TEST_IDS.assetId1, xmp_xml: mockDevelopXmp() } },
+        { name: "import_photo", arguments: { mode: "upload_session", filename: "shot.jpg" } },
+      ];
+
+      adobeCalls = 0;
+      for (const call of writeCalls) {
+        const res2026 = await handleMcpRequest(
+          mcp2026Request("tools/call", call),
+          testEnv,
+          readOnlyCtx,
+        );
+        expect(res2026.status, `2026 ${call.name}`).toBe(403);
+        const h2026 = res2026.headers.get("WWW-Authenticate") ?? "";
+        expect(h2026).toContain('error="insufficient_scope"');
+        expect(h2026).toContain('scope="lightroom:read lightroom:write"');
+        expect(h2026).toContain(
+          `resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
+        );
+
+        const res2025 = await handleMcpRequest(
+          mcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: call }),
+          testEnv,
+          readOnlyCtx,
+        );
+        expect(res2025.status, `2025 ${call.name}`).toBe(403);
+        const h2025 = res2025.headers.get("WWW-Authenticate") ?? "";
+        expect(h2025).toContain('error="insufficient_scope"');
+        expect(h2025).toContain('scope="lightroom:read lightroom:write"');
+        expect(h2025).toContain(
+          `resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
+        );
+      }
+      expect(adobeCalls).toBe(0);
+
+      // Write scope & legacy `lightroom` scope both pass on write tools
+      const writeOk = await handleMcpRequest(
+        mcp2026Request("tools/call", {
+          name: "delete_project_album",
+          arguments: { album_id: TEST_IDS.projectAlbumId },
+        }),
+        testEnv,
+        writeCtx,
+      );
+      expect(writeOk.status).toBe(200);
+
+      const legacyOk = await handleMcpRequest(
+        mcp2026Request("tools/call", {
+          name: "delete_project_album",
+          arguments: { album_id: TEST_IDS.projectAlbumId },
+        }),
+        testEnv,
+        legacyCtx,
+      );
+      expect(legacyOk.status).toBe(200);
+    });
+
+    it("enforces stateless inputRequired.elicit confirmation on delete_project_album, set_develop_xmp, and import_photo", async () => {
+      const accountId = uniqueAccountId();
+      await seedVault(accountId);
+      const otherAccountId = uniqueAccountId();
+      await seedVault(otherAccountId);
+
+      const props: Props = {
+        accountId,
+        email: "alice@example.com",
+        grantCreatedAt: Math.floor(Date.now() / 1000),
+      };
+      const otherProps: Props = {
+        accountId: otherAccountId,
+        email: "alice@example.com",
+        grantCreatedAt: Math.floor(Date.now() / 1000),
+      };
+
+      const adobeMutations: string[] = [];
+      mockFetch((url, init, req) => {
+        const method = (init?.method ?? req.method).toUpperCase();
+        if (url.pathname === "/v2/account") {
+          return lrJsonResponse(mockAdobeAccount({ id: accountId, email: "alice@example.com" }));
+        }
+        if (url.pathname === "/v2/catalog") return lrJsonResponse(mockAdobeCatalog());
+        if (/^\/v2\/catalogs\/[a-f0-9]{32}\/albums\/[a-f0-9]{32}$/.test(url.pathname) && method === "DELETE") {
+          adobeMutations.push(`DELETE ${url.pathname}`);
+          return new Response(null, { status: 204 });
+        }
+        if (/^\/v2\/catalogs\/[a-f0-9]{32}\/assets\/[a-f0-9]{32}\/xmp\/develop$/.test(url.pathname) && method === "PUT") {
+          adobeMutations.push(`PUT ${url.pathname}`);
+          return new Response(null, { status: 204 });
+        }
+        return new Response(`Unhandled: ${method} ${url.href}`, { status: 404 });
+      });
+
+      const elicitCaps = { elicitation: { form: {} } };
+
+      // --- 1. delete_project_album ---
+      // Round 1: prompts without calling Adobe
+      const delRound1 = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+            { clientCapabilities: elicitCaps },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      const delPrompt = delRound1.result as {
+        resultType: string;
+        requestState: string;
+        inputRequests: { confirm: { method: string; params: { message: string } } };
+      };
+      expect(delPrompt.resultType).toBe("input_required");
+      expect(typeof delPrompt.requestState).toBe("string");
+      expect(delPrompt.inputRequests.confirm.method).toBe("elicitation/create");
+      expect(delPrompt.inputRequests.confirm.params.message).toContain(TEST_IDS.projectAlbumId);
+      expect(adobeMutations).toEqual([]);
+
+      // Round 2: decline cancels cleanly without calling Adobe
+      const delDecline = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+            {
+              clientCapabilities: elicitCaps,
+              requestState: delPrompt.requestState,
+              inputResponses: { confirm: { action: "decline" } },
+            },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect((delDecline.result as { isError?: boolean }).isError).toBe(true);
+      expect(adobeMutations).toEqual([]);
+
+      // Round 2: accept with confirm: false also cancels cleanly without calling Adobe
+      const delFalse = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+            {
+              clientCapabilities: elicitCaps,
+              requestState: delPrompt.requestState,
+              inputResponses: { confirm: { action: "accept", content: { confirm: false } } },
+            },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect((delFalse.result as { isError?: boolean }).isError).toBe(true);
+      expect(adobeMutations).toEqual([]);
+
+      // Tampered requestState rejected at protocol seam (-32602), zero Adobe calls
+      // Flip the FIRST character of the base64url MAC segment (last char carries discarded padding bits).
+      const macDot = delPrompt.requestState.lastIndexOf(".");
+      const firstMacChar = delPrompt.requestState[macDot + 1]!;
+      const tamperedState =
+        delPrompt.requestState.slice(0, macDot + 1) +
+        (firstMacChar === "A" ? "B" : "A") +
+        delPrompt.requestState.slice(macDot + 2);
+      const delTampered = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+            {
+              clientCapabilities: elicitCaps,
+              requestState: tamperedState,
+              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
+            },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect((delTampered.error as { code?: number })?.code).toBe(-32602);
+      expect(adobeMutations).toEqual([]);
+
+      // Cross-account replay rejected (-32602), zero Adobe calls
+      const delWrongAccount = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+            {
+              clientCapabilities: elicitCaps,
+              requestState: delPrompt.requestState,
+              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
+            },
+          ),
+          testEnv,
+          makeCtx(otherProps),
+        ),
+      );
+      expect((delWrongAccount.error as { code?: number })?.code).toBe(-32602);
+      expect(adobeMutations).toEqual([]);
+
+      // Swapped target album_id re-prompts instead of executing!
+      const delSwapped = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "delete_project_album", arguments: { album_id: TEST_IDS.albumId } },
+            {
+              clientCapabilities: elicitCaps,
+              requestState: delPrompt.requestState,
+              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
+            },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect((delSwapped.result as { resultType?: string }).resultType).toBe("input_required");
+      expect(adobeMutations).toEqual([]);
+
+      // Round 2: matching state + confirm: true executes DELETE!
+      const delConfirm = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+            {
+              clientCapabilities: elicitCaps,
+              requestState: delPrompt.requestState,
+              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
+            },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect((delConfirm.result as { resultType?: string }).resultType).toBe("complete");
+      expect(
+        (delConfirm.result as { structuredContent: { deleted: boolean } }).structuredContent.deleted,
+      ).toBe(true);
+      expect(adobeMutations).toHaveLength(1);
+
+      // Non-elicitation 2026 client & URL-only elicitation client proceed directly
+      adobeMutations.length = 0;
+      const noElicitRes = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+            { clientCapabilities: { elicitation: { url: {} } } },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect((noElicitRes.result as { resultType?: string }).resultType).toBe("complete");
+      expect(adobeMutations).toHaveLength(1);
+
+      // Legacy 2025 client proceeds directly without prompting
+      adobeMutations.length = 0;
+      const legacyDel = await parseJsonRpcResponse(
+        await callMcpTool(accountId, "delete_project_album", { album_id: TEST_IDS.projectAlbumId }),
+      );
+      expect(
+        (legacyDel.result as { structuredContent: { deleted: boolean } }).structuredContent.deleted,
+      ).toBe(true);
+      expect(adobeMutations).toHaveLength(1);
+
+      // --- 2. set_develop_xmp ---
+      adobeMutations.length = 0;
+      const validXmp = mockDevelopXmp({ exposure: "+0.50" });
+      const xmpRound1 = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "set_develop_xmp", arguments: { asset_id: TEST_IDS.assetId1, xmp_xml: validXmp } },
+            { clientCapabilities: elicitCaps },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      const xmpPrompt = xmpRound1.result as { resultType: string; requestState: string };
+      expect(xmpPrompt.resultType).toBe("input_required");
+      expect(adobeMutations).toEqual([]);
+
+      const xmpConfirm = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "set_develop_xmp", arguments: { asset_id: TEST_IDS.assetId1, xmp_xml: validXmp } },
+            {
+              clientCapabilities: elicitCaps,
+              requestState: xmpPrompt.requestState,
+              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
+            },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect((xmpConfirm.result as { resultType?: string }).resultType).toBe("complete");
+      expect(adobeMutations).toHaveLength(1);
+
+      // --- 3. import_photo ---
+      const importRound1 = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            {
+              name: "import_photo",
+              arguments: { mode: "upload_session", filename: "confirmed.jpg", content_type: "image/jpeg" },
+            },
+            { clientCapabilities: elicitCaps },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      const importPrompt = importRound1.result as { resultType: string; requestState: string };
+      expect(importPrompt.resultType).toBe("input_required");
+
+      // Cancel declines cleanly
+      const importCancel = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            {
+              name: "import_photo",
+              arguments: { mode: "upload_session", filename: "confirmed.jpg", content_type: "image/jpeg" },
+            },
+            {
+              clientCapabilities: elicitCaps,
+              requestState: importPrompt.requestState,
+              inputResponses: { confirm: { action: "cancel" } },
+            },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect((importCancel.result as { isError?: boolean }).isError).toBe(true);
+
+      // Confirm succeeds and mints upload_ready session
+      const importConfirm = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            {
+              name: "import_photo",
+              arguments: { mode: "upload_session", filename: "confirmed.jpg", content_type: "image/jpeg" },
+            },
+            {
+              clientCapabilities: elicitCaps,
+              requestState: importPrompt.requestState,
+              inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
+            },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect(
+        (importConfirm.result as { structuredContent: { status: string } }).structuredContent.status,
+      ).toBe("upload_ready");
+    });
+
+    it("hardens confirmation retries, legacy era separation, write-scope preflight ordering, and progress 401 escape", async () => {
+      const accountId = uniqueAccountId();
+      await seedVault(accountId);
+      const props: Props = {
+        accountId,
+        email: "alice@example.com",
+        grantCreatedAt: Math.floor(Date.now() / 1000),
+      };
+      const adobeCalls: string[] = [];
+      mockFetch((url, init, req) => {
+        const method = (init?.method ?? req.method).toUpperCase();
+        adobeCalls.push(`${method} ${url.pathname}`);
+        if (url.pathname === "/v2/catalog") return lrJsonResponse(mockAdobeCatalog());
+        if (method === "DELETE" && url.pathname.includes("/albums/")) {
+          return new Response(null, { status: 204 });
+        }
+        return new Response("Not Found", { status: 404 });
+      });
+
+      const elicitCaps = { elicitation: { form: {} } };
+
+      // 1. Declined retry that strips elicitation capabilities MUST still cancel (never execute!)
+      const round1 = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+            { clientCapabilities: elicitCaps },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      const state = (round1.result as { requestState: string }).requestState;
+      const declinedNoCaps = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+            {
+              clientCapabilities: {},
+              requestState: state,
+              inputResponses: { confirm: { action: "decline" } },
+            },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect((declinedNoCaps.result as { isError?: boolean }).isError).toBe(true);
+      expect(adobeCalls).toEqual([]);
+
+      // 2. Malformed `accept` payload re-elicits instead of reporting user cancellation
+      const malformedAccept = await parseJsonRpcResponse(
+        await handleMcpRequest(
+          mcp2026Request(
+            "tools/call",
+            { name: "delete_project_album", arguments: { album_id: TEST_IDS.projectAlbumId } },
+            {
+              clientCapabilities: elicitCaps,
+              requestState: state,
+              inputResponses: { confirm: { action: "accept", content: { confirm: "yes" } } },
+            },
+          ),
+          testEnv,
+          makeCtx(props),
+        ),
+      );
+      expect((malformedAccept.result as { resultType?: string }).resultType).toBe("input_required");
+      expect(adobeCalls).toEqual([]);
+
+      // 3. 2025 legacy request carrying reserved clientCapabilities _meta key must NOT trigger inputRequired
+      const legacyWithMetaRes = await handleMcpRequest(
+        mcpRequest(
+          {
+            jsonrpc: "2.0",
+            id: 77,
+            method: "tools/call",
+            params: {
+              name: "delete_project_album",
+              arguments: { album_id: TEST_IDS.projectAlbumId },
+              _meta: { [CLIENT_CAPABILITIES_META_KEY]: elicitCaps },
+            },
+          },
+          { headers: { "MCP-Protocol-Version": "2025-11-25" } },
+        ),
+        testEnv,
+        makeCtx(props),
+      );
+      expect(legacyWithMetaRes.status).toBe(200);
+      const legacyParsed = await parseJsonRpcResponse(legacyWithMetaRes);
+      expect((legacyParsed.result as { isError?: boolean }).isError).not.toBe(true);
+      expect((legacyParsed.result as { structuredContent?: { deleted: boolean } }).structuredContent?.deleted).toBe(true);
+
+      // 4. Read-only token calling a write tool with a DEAD Adobe vault gets 403 insufficient_scope (not 401!)
+      const emptyVaultAccount = uniqueAccountId();
+      const emptyProps: Props = {
+        accountId: emptyVaultAccount,
+        email: "alice@example.com",
+        grantCreatedAt: Math.floor(Date.now() / 1000),
+      };
+      const readOnlyAuth = {
+        token: "ro-token",
+        audience: `${PUBLIC_ORIGIN}/mcp`,
+        scope: ["lightroom:read"],
+        userId: emptyVaultAccount,
+        clientId: "test-client",
+      };
+      const modernWriteDenied = await handleMcpRequest(
+        mcp2026Request("tools/call", {
+          name: "delete_project_album",
+          arguments: { album_id: TEST_IDS.projectAlbumId },
+        }),
+        testEnv,
+        makeCtx(emptyProps, readOnlyAuth),
+      );
+      expect(modernWriteDenied.status).toBe(403);
+      expect(modernWriteDenied.headers.get("WWW-Authenticate")).toContain('error="insufficient_scope"');
+
+      const legacyWriteDenied = await handleMcpRequest(
+        mcpRequest({
+          jsonrpc: "2.0",
+          id: 78,
+          method: "tools/call",
+          params: {
+            name: "delete_project_album",
+            arguments: { album_id: TEST_IDS.projectAlbumId },
+          },
+        }),
+        testEnv,
+        makeCtx(emptyProps, readOnlyAuth),
+      );
+      expect(legacyWriteDenied.status).toBe(403);
+      expect(legacyWriteDenied.headers.get("WWW-Authenticate")).toContain('error="insufficient_scope"');
+
+      // 5. get_photos WITH progressToken still escapes as HTTP 401 when first Adobe fetch hits invalid_grant
+      const expiredAccount = uniqueAccountId();
+      await seedVault(expiredAccount, { access_token: "revoked-at-adobe" });
+      const expiredProps: Props = {
+        accountId: expiredAccount,
+        email: "alice@example.com",
+        grantCreatedAt: Math.floor(Date.now() / 1000),
+      };
+      mockFetch((url) => {
+        if (url.origin === LIGHTROOM_API_ORIGIN) return new Response("Unauthorized", { status: 401 });
+        if (url.origin === ADOBE_IMS_ORIGIN && url.pathname === "/ims/token/v3") {
+          return new Response(
+            JSON.stringify({ error: "invalid_grant", error_description: "Revoked" }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 404 });
+      });
+      const getPhotosReauth = await handleMcpRequest(
+        mcp2026Request(
+          "tools/call",
+          { name: "get_photos", arguments: { asset_ids: [TEST_IDS.assetId1, TEST_IDS.assetId2] } },
+          { progressToken: "prog-reauth-1" },
+        ),
+        testEnv,
+        makeCtx(expiredProps),
+      );
+      expect(getPhotosReauth.status).toBe(401);
+      expect(getPhotosReauth.headers.get("WWW-Authenticate")).toContain('error="invalid_token"');
+      expect(getPhotosReauth.headers.get("Vary")).toBeNull();
     });
   });
 });

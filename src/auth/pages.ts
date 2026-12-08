@@ -1,4 +1,6 @@
 import type { ConsentDescription } from "@cloudflare/workers-oauth-provider";
+// Circular with oauth.ts (which imports the renderers); only used at call time, so safe in ESM.
+import { hasWriteScope, OAUTH_SCOPE_READ } from "./oauth.ts";
 
 /**
  * Baseline Content-Security-Policy for every HTML response (R5, KTD5).
@@ -107,7 +109,9 @@ export function renderPage(
 /**
  * The OAuth consent page (R6). Every client-supplied string is escaped. Shows the
  * verified CIMD domain (or an "unverified" label for DCR clients), where tokens
- * are sent, a loopback warning, and the exact permission boundary.
+ * are sent, a loopback warning, and the exact permission boundary for the
+ * requested scopes: read-only (`lightroom:read`, the default) or read + write
+ * (`lightroom:write` or the legacy `lightroom` alias).
  */
 export function renderConsentPage(
   details: ConsentDescription,
@@ -131,6 +135,19 @@ export function renderConsentPage(
       ? `<p class="warn"><strong>This sends access to an app running on your computer.</strong> ` +
         `Any local program could be listening, whatever name it claims. Continue only if you just started connecting from it.</p>`
       : "";
+  const requested = Array.isArray(details.scope) ? details.scope : [];
+  const effectiveScopes = requested.length > 0 ? requested : [OAUTH_SCOPE_READ];
+  const canWrite = hasWriteScope(effectiveScopes);
+  const capabilities = canWrite
+    ? `<li><strong>Create, update and delete project albums</strong> (and project sets) owned by this app, and add photos to them. Your regular albums are not modified.</li>` +
+      `<li><strong>Overwrite develop (XMP) settings</strong> on photos it edits.</li>` +
+      `<li><strong>Import new photos into your catalog</strong>. Imports cannot be undone through this connection.</li>`
+    : "";
+  const boundary = canWrite
+    ? `<p class="muted">Adobe's Lightroom API does not let this app delete photos, remove photos from albums, ` +
+      `or edit ratings, flags or keywords.</p>`
+    : `<p class="muted"><strong>This is a read-only connection:</strong> this app cannot create, modify, or delete albums, ` +
+      `edit develop settings, or import photos.</p>`;
   const body =
     `<p>${who} wants to connect to your Adobe Lightroom account. ` +
     `Access will be sent to <strong>${destination}</strong>.</p>` +
@@ -138,12 +155,9 @@ export function renderConsentPage(
     `<p>If you continue, this app will be able to:</p>` +
     `<ul>` +
     `<li><strong>Read your entire Lightroom cloud catalog</strong>: photos, videos, albums, metadata, locations, renditions and full-resolution exports.</li>` +
-    `<li><strong>Create, update and delete project albums</strong> (and project sets) owned by this app, and add photos to them. Your regular albums are not modified.</li>` +
-    `<li><strong>Overwrite develop (XMP) settings</strong> on photos it edits.</li>` +
-    `<li><strong>Import new photos into your catalog</strong>. Imports cannot be undone through this connection.</li>` +
+    capabilities +
     `</ul>` +
-    `<p class="muted">Adobe's Lightroom API does not let this app delete photos, remove photos from albums, ` +
-    `or edit ratings, flags or keywords.</p>` +
+    boundary +
     `<p>Next you sign in with your Adobe account.</p>` +
     `<form method="post" action="/authorize">` +
     `<input type="hidden" name="handle" value="${escapeHtml(handle)}">` +
