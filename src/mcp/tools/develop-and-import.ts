@@ -4,10 +4,7 @@ import { MAX_SOURCE_URL_IMPORT_BYTES } from "../../lightroom/client.ts";
 import { normalizeMasterMediaType } from "../../lightroom/media-type.ts";
 import { parseDevelopXmp } from "../../lightroom/xmp.ts";
 import { MAX_UPLOAD_CHUNK_BYTES, mintTransferToken } from "../../routes/transfers.ts";
-import {
-  checkDestructiveConfirmation,
-  checkOutstandingCancellation,
-} from "../confirmation.ts";
+import { checkOutstandingCancellation } from "../confirmation.ts";
 import {
   buildToolMeta,
   createWriteScopeChallenge,
@@ -120,20 +117,11 @@ export function registerDevelopAndImportTools(server: McpServer, ctx: ToolContex
       runTool(
         ctx.reauthSentinel,
         async () => {
+          const cancelled = checkOutstandingCancellation(extra);
+          if (cancelled) return cancelled;
           if ((xmp_xml === undefined) === (copy_from_asset_id === undefined)) {
             throw new Error("Provide exactly one of xmp_xml or copy_from_asset_id.");
           }
-          const confirmation = await checkDestructiveConfirmation(ctx.confirmationCodec, extra, {
-            tool: "set_develop_xmp",
-            era: ctx.era,
-            canonicalArgs: { asset_id, xmp_xml, copy_from_asset_id, include_geometry },
-            message:
-              xmp_xml !== undefined
-                ? `Overwrite external develop XMP settings on Lightroom asset ${asset_id} from the provided XMP/RDF XML packet? Existing external develop settings on this asset will be replaced.`
-                : `Overwrite external develop XMP settings on Lightroom asset ${asset_id} by copying from ${copy_from_asset_id}` +
-                  `${include_geometry ? " (including crop, transform, spot removal, and masks)" : " (stripping source geometry and preserving target crop)"}?`,
-          });
-          if (!confirmation.proceed) return confirmation.response;
 
           const client = ctx.client.withSignal(extra.mcpReq.signal);
           await client.setDevelopXmp(asset_id, {
